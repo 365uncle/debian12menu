@@ -1,0 +1,1872 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Debian 12 VPS 综合运维管理脚本
+# 文件名: debian12menu.sh
+# 快捷指令: /usr/local/bin/debian12
+# ==============================================================================
+
+# ---------- 全局常量与配置 ----------
+SCRIPT_VERSION="1.2.1"
+SHORTCUT_PATH="/usr/local/bin/debian12"
+REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
+REBOOT_CRON_TAG="# debian12menu-auto-reboot"
+PREVIEW_MODE=0
+_SSH_ACTIVE_BACKUP_DIR=""
+_SSH_ABORT=0
+
+# ---------- 终端颜色定义 ----------
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+PLAIN='\033[0m'
+
+# ---------- 通用辅助函数 ----------
+pause_and_continue() {
+    echo ""
+    read -rp "按回车键继续..." _ || true
+}
+
+# 安全读取菜单选项：自动剔除 Windows CRLF 残留的 \r 与首尾空格，遇到 EOF 时返回非 0 防止死循环
+read_menu_choice() {
+    local prompt="$1"
+    local __out_var="$2"
+    local raw_input=""
+    if ! read -rp "$prompt" raw_input; then
+        return 1
+    fi
+    raw_input="${raw_input//$'\r'/}"
+    raw_input="${raw_input#"${raw_input%%[![:space:]]*}"}"
+    raw_input="${raw_input%"${raw_input##*[![:space:]]}"}"
+    printf -v "$__out_var" '%s' "$raw_input"
+    return 0
+}
+
+# 打印命令行帮助信息
+show_help() {
+    cat <<EOF
+用法: $(basename "$0") [选项]
+
+Debian 12 VPS 综合运维管理脚本 (v${SCRIPT_VERSION})
+
+选项:
+  -p, --preview   强制启用纯菜单 UI 预览模式（仅模拟提示，不修改本机系统）
+  -v, --version   显示当前脚本版本号并退出
+  -h, --help      显示本帮助信息并退出
+
+说明:
+  在非 Linux 环境（如 Windows Git Bash / macOS）下运行将自动进入预览模式。
+EOF
+}
+
+# 初始化运行模式：支持 --help / --version / --preview 参数，或在非 Linux 环境自动进入纯菜单 UI 预览模式
+init_runtime_mode() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --help|-h)
+                show_help
+                exit 0
+                ;;
+            --version|-v)
+                echo "debian12menu.sh v${SCRIPT_VERSION}"
+                exit 0
+                ;;
+            --preview|-p)
+                PREVIEW_MODE=1
+                ;;
+            *)
+                echo -e "${YELLOW}提示：已忽略未知参数 '${arg}'（使用 --help 查看支持的参数）。${PLAIN}"
+                ;;
+        esac
+    done
+
+    local os_name
+    os_name="$(uname -s 2>/dev/null || echo unknown)"
+    if [[ "$PREVIEW_MODE" -eq 0 && "$os_name" != "Linux" ]]; then
+        PREVIEW_MODE=1
+        echo -e "${YELLOW}【本地预览模式】检测到非 Linux 环境 (${os_name})，已自动进入纯菜单 UI 预览模式。${PLAIN}"
+        echo -e "${YELLOW}所有各级菜单可正常交互跳转，点击具体功能仅打印模拟提示，不会修改本机系统。${PLAIN}"
+    elif [[ "$PREVIEW_MODE" -eq 1 ]]; then
+        echo -e "${YELLOW}【本地预览模式】已通过 --preview 参数启用纯菜单 UI 预览模式（仅模拟提示，不修改系统）。${PLAIN}"
+    fi
+}
+
+# 预览模式调度封装：预览模式下只打印模拟提示，正式环境下执行真实函数
+run_or_preview() {
+    local label="$1"
+    local fn="$2"
+    if [[ "$PREVIEW_MODE" -eq 1 ]]; then
+        echo -e "${YELLOW}【预览模式】模拟执行：${label}（正式部署到 Debian 12 VPS 后将执行真实业务逻辑，当前不会修改本机系统）${PLAIN}"
+        return 0
+    fi
+    "$fn"
+}
+
+require_root() {
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        echo -e "${RED}错误：此操作需要 root 权限，请使用 root 用户或 sudo 运行脚本。${PLAIN}"
+        return 1
+    fi
+    return 0
+}
+
+# 远程脚本统一执行器：下载到临时文件 -> 非空与 bash -n 校验 -> 独立子 Shell 透传参数执行 -> 自动清理
+run_remote_script() {
+    local label="$1"
+    local url="$2"
+    shift 2
+
+    local tmp
+    tmp="$(mktemp /tmp/debian12menu_remote.XXXXXX.sh)" || {
+        echo -e "${RED}${label}：创建临时文件失败。${PLAIN}"
+        return 1
+    }
+
+    if command -v curl >/dev/null 2>&1; then
+        if ! curl -fsSL "$url" -o "$tmp" || [[ ! -s "$tmp" ]]; then
+            echo -e "${RED}${label}：脚本下载失败或内容为空（请检查网络/地址），已中止。${PLAIN}"
+            rm -f "$tmp"
+            return 1
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if ! wget -qO "$tmp" "$url" || [[ ! -s "$tmp" ]]; then
+            echo -e "${RED}${label}：脚本下载失败或内容为空（请检查网络/地址），已中止。${PLAIN}"
+            rm -f "$tmp"
+            return 1
+        fi
+    else
+        echo -e "${RED}${label}：缺少依赖命令 curl / wget，请先执行 [2.1 一键安装常用依赖]。${PLAIN}"
+        rm -f "$tmp"
+        return 1
+    fi
+
+    if ! bash -n "$tmp" 2>/dev/null; then
+        echo -e "${RED}${label}：下载的脚本未通过 bash -n 语法校验（可能为错误页面或下载不完整），已中止。${PLAIN}"
+        rm -f "$tmp"
+        return 1
+    fi
+
+    (
+        bash "$tmp" "$@"
+    )
+    local rc=$?
+    rm -f "$tmp"
+    return $rc
+}
+
+is_valid_ipv4() {
+    local ip="$1"
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local IFS='.'
+    local -a octets
+    read -ra octets <<< "$ip"
+    local o
+    for o in "${octets[@]}"; do
+        # 拒绝类似 01、001 的前导零
+        if [[ ${#o} -gt 1 && "$o" == 0* ]]; then
+            return 1
+        fi
+        if (( o < 0 || o > 255 )); then
+            return 1
+        fi
+    done
+    return 0
+}
+
+is_valid_ipv4_cidr() {
+    local cidr="$1"
+    [[ "$cidr" =~ ^([^/]+)/([0-9]|[12][0-9]|3[0-2])$ ]] || return 1
+    is_valid_ipv4 "${BASH_REMATCH[1]}"
+}
+
+# 确保 /etc/nftables.conf 存在、包含 shebang 与 /etc/nftables.d/*.nft 引入，并启用 nftables 开机自启
+ensure_nftables_main_conf() {
+    local main_conf="/etc/nftables.conf"
+    if [[ ! -f "$main_conf" ]]; then
+        cat > "$main_conf" <<'EOF'
+#!/usr/sbin/nft -f
+
+include "/etc/nftables.d/*.nft"
+EOF
+        chmod 755 "$main_conf"
+    else
+        local first_line
+        first_line="$(head -n 1 "$main_conf" 2>/dev/null || true)"
+        if [[ "$first_line" != "#!/usr/sbin/nft -f" ]]; then
+            local tmp_nft
+            tmp_nft="$(mktemp)" || return 1
+            {
+                echo "#!/usr/sbin/nft -f"
+                cat "$main_conf"
+            } > "$tmp_nft" && cat "$tmp_nft" > "$main_conf"
+            rm -f "$tmp_nft"
+        fi
+
+        if ! grep -qE '^[[:space:]]*include[[:space:]]+"/etc/nftables\.d/\*\.nft"' "$main_conf"; then
+            printf '\ninclude "/etc/nftables.d/*.nft"\n' >> "$main_conf"
+        fi
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl enable --now nftables >/dev/null 2>&1 \
+            || echo -e "${YELLOW}警告：systemctl enable --now nftables 执行异常，请稍后检查服务状态。${PLAIN}"
+    fi
+}
+
+# 优先使用 reload 重载 SSH 配置（不中断监听），不支持或失败时回退 restart
+reload_or_restart_ssh_service() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
+            || systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null
+    else
+        service ssh reload 2>/dev/null || service sshd reload 2>/dev/null \
+            || service ssh restart 2>/dev/null || service sshd restart 2>/dev/null
+    fi
+}
+
+# 两阶段 SSH 修改的中断信号自动回滚处理器（置位 _SSH_ABORT，避免外层函数二次回滚）
+ssh_trap_rollback() {
+    trap - INT TERM HUP
+    _SSH_ABORT=1
+    if [[ -n "$_SSH_ACTIVE_BACKUP_DIR" && -d "$_SSH_ACTIVE_BACKUP_DIR" ]]; then
+        echo ""
+        echo -e "${YELLOW}检测到中断信号，正在自动还原 SSH 配置文件...${PLAIN}"
+        restore_ssh_configs "$_SSH_ACTIVE_BACKUP_DIR"
+        reload_or_restart_ssh_service
+        rm -rf "$_SSH_ACTIVE_BACKUP_DIR"
+        _SSH_ACTIVE_BACKUP_DIR=""
+        echo -e "${GREEN}已自动回滚 SSH 配置并清理临时备份。${PLAIN}"
+    fi
+}
+
+backup_ssh_configs() {
+    local backup_dir
+    backup_dir="$(mktemp -d /tmp/debian12menu_ssh_bak.XXXXXX)" || return 1
+
+    if [[ -f /etc/ssh/sshd_config ]]; then
+        cp -a /etc/ssh/sshd_config "$backup_dir/sshd_config" || { rm -rf "$backup_dir"; return 1; }
+    fi
+
+    if [[ -d /etc/ssh/sshd_config.d ]]; then
+        cp -a /etc/ssh/sshd_config.d "$backup_dir/sshd_config.d" || { rm -rf "$backup_dir"; return 1; }
+    fi
+
+    echo "$backup_dir"
+}
+
+restore_ssh_configs() {
+    local backup_dir="$1"
+    [[ -n "$backup_dir" && -d "$backup_dir" ]] || return 1
+
+    if [[ -f "$backup_dir/sshd_config" ]]; then
+        cp -a "$backup_dir/sshd_config" /etc/ssh/sshd_config
+    fi
+
+    if [[ -d "$backup_dir/sshd_config.d" ]]; then
+        mkdir -p /etc/ssh/sshd_config.d
+        rm -f /etc/ssh/sshd_config.d/*.conf
+        cp -a "$backup_dir/sshd_config.d/." /etc/ssh/sshd_config.d/
+    fi
+}
+
+# 将多行配置插入 /etc/ssh/sshd_config 的全局区（第一个 Match 块之前）
+insert_sshd_global_lines() {
+    local lines_block="$1"
+    local tmp_file
+    tmp_file="$(mktemp)" || return 1
+
+    SSHD_BLOCK="$lines_block" awk '
+        BEGIN { inserted = 0 }
+        !inserted && /^[[:space:]]*[Mm][Aa][Tt][Cc][Hh][[:space:]]+/ {
+            print ENVIRON["SSHD_BLOCK"]
+            inserted = 1
+        }
+        { print }
+        END {
+            if (!inserted) {
+                print ENVIRON["SSHD_BLOCK"]
+            }
+        }
+    ' /etc/ssh/sshd_config > "$tmp_file" && cat "$tmp_file" > /etc/ssh/sshd_config
+    local rc=$?
+    rm -f "$tmp_file"
+    return $rc
+}
+
+# 统一清理主配置及 .d/*.conf 中的 Port 项，并写入指定端口列表
+set_ssh_ports() {
+    local ports=("$@")
+    local port_lines=""
+    local p
+
+    for p in "${ports[@]}"; do
+        if [[ -z "$port_lines" ]]; then
+            port_lines="Port ${p}"
+        else
+            port_lines="${port_lines}"$'\n'"Port ${p}"
+        fi
+    done
+
+    sed -i -E '/^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]+/d' /etc/ssh/sshd_config
+    if [[ -d /etc/ssh/sshd_config.d ]]; then
+        local conf
+        for conf in /etc/ssh/sshd_config.d/*.conf; do
+            [[ -f "$conf" ]] || continue
+            sed -i -E '/^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]+/d' "$conf"
+        done
+    fi
+
+    insert_sshd_global_lines "$port_lines"
+}
+
+# 统一覆盖主配置及 .d/*.conf 中的 PasswordAuthentication / PubkeyAuthentication
+set_ssh_auth_options() {
+    local pass_val="$1"
+    local pubkey_val="$2"
+    local auth_lines
+    auth_lines="PasswordAuthentication ${pass_val}"$'\n'"PubkeyAuthentication ${pubkey_val}"
+
+    sed -i -E '/^[[:space:]]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn]|[Pp][Uu][Bb][Kk][Ee][Yy][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn])[[:space:]]+/d' /etc/ssh/sshd_config
+    if [[ -d /etc/ssh/sshd_config.d ]]; then
+        local conf
+        for conf in /etc/ssh/sshd_config.d/*.conf; do
+            [[ -f "$conf" ]] || continue
+            sed -i -E '/^[[:space:]]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn]|[Pp][Uu][Bb][Kk][Ee][Yy][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn])[[:space:]]+/d' "$conf"
+        done
+    fi
+
+    insert_sshd_global_lines "$auth_lines"
+}
+
+# 统一覆盖主配置及 .d/*.conf 中的 PermitRootLogin
+set_ssh_root_login() {
+    local val="$1"
+
+    sed -i -E '/^[[:space:]]*[Pp][Ee][Rr][Mm][Ii][Tt][Rr][Oo][Oo][Tt][Ll][Oo][Gg][Ii][Nn][[:space:]]+/d' /etc/ssh/sshd_config
+    if [[ -d /etc/ssh/sshd_config.d ]]; then
+        local conf
+        for conf in /etc/ssh/sshd_config.d/*.conf; do
+            [[ -f "$conf" ]] || continue
+            sed -i -E '/^[[:space:]]*[Pp][Ee][Rr][Mm][Ii][Tt][Rr][Oo][Oo][Tt][Ll][Oo][Gg][Ii][Nn][[:space:]]+/d' "$conf"
+        done
+    fi
+
+    insert_sshd_global_lines "PermitRootLogin ${val}"
+}
+
+# ==============================================================================
+# 快捷指令自动注册 & 脚本自更新
+# 设计说明：
+#   - 每次启动检测 /usr/local/bin/debian12 是否存在且可执行。
+#   - 若当前通过本地真实文件运行（非 /dev/fd/ 或 /proc/*/fd/ 进程替换），
+#     优先直接拷贝自身到 /usr/local/bin/debian12；
+#   - 若通过 `bash <(curl ...)` 远程拉取运行，则从 $REPO_RAW_URL 下载写入并赋权。
+# ==============================================================================
+download_script_to_temp() {
+    local target_tmp="$1"
+    if [[ "$REPO_RAW_URL" == *"<你的GitHub用户名>"* || "$REPO_RAW_URL" == *"<仓库名>"* ]]; then
+        echo -e "${YELLOW}提示：REPO_RAW_URL 仍为占位符，尚未配置真实 GitHub Raw 链接。${PLAIN}"
+        return 2
+    fi
+
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$REPO_RAW_URL" -o "$target_tmp" || return 1
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$target_tmp" "$REPO_RAW_URL" || return 1
+    else
+        echo -e "${RED}错误：系统中未找到 curl 或 wget，无法远程下载脚本。${PLAIN}"
+        return 1
+    fi
+
+    # 基本完整性与语法校验，防止下载到 404 HTML 页面覆盖本地脚本
+    if [[ ! -s "$target_tmp" ]] || ! head -n 1 "$target_tmp" | grep -qE '^#!/.*(bash|sh)'; then
+        echo -e "${RED}错误：下载内容不是有效的 Shell 脚本，已放弃写入。${PLAIN}"
+        return 1
+    fi
+
+    if ! bash -n "$target_tmp" 2>/dev/null; then
+        echo -e "${RED}错误：下载的脚本未通过 bash -n 语法校验，已放弃写入。${PLAIN}"
+        return 1
+    fi
+
+    return 0
+}
+
+install_shortcut() {
+    if [[ "$PREVIEW_MODE" -eq 1 ]]; then
+        return 0
+    fi
+
+    if [[ -x "$SHORTCUT_PATH" ]]; then
+        return 0
+    fi
+
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        echo -e "${YELLOW}提示：当前非 root 用户，跳过自动注册快捷指令 ${SHORTCUT_PATH}。${PLAIN}"
+        return 0
+    fi
+
+    local self_path="${BASH_SOURCE[0]:-$0}"
+    if [[ -f "$self_path" && "$self_path" != /dev/fd/* && "$self_path" != /proc/*/fd/* ]]; then
+        if install -m 755 "$self_path" "$SHORTCUT_PATH"; then
+            echo -e "${GREEN}已自动注册快捷指令：后续在终端直接输入 debian12 即可呼出本菜单。${PLAIN}"
+        else
+            echo -e "${YELLOW}警告：复制脚本至 ${SHORTCUT_PATH} 失败，不影响本次运行。${PLAIN}"
+        fi
+        return 0
+    fi
+
+    local tmp_script
+    tmp_script="$(mktemp)" || return 0
+    if download_script_to_temp "$tmp_script"; then
+        if install -m 755 "$tmp_script" "$SHORTCUT_PATH"; then
+            rm -f "$tmp_script"
+            echo -e "${GREEN}已从远程仓库自动注册快捷指令：后续直接输入 debian12 即可呼出本菜单。${PLAIN}"
+        else
+            rm -f "$tmp_script"
+            echo -e "${YELLOW}警告：写入 ${SHORTCUT_PATH} 失败，不影响本次运行。${PLAIN}"
+        fi
+    else
+        rm -f "$tmp_script"
+        echo -e "${YELLOW}提示：跳过自动注册 ${SHORTCUT_PATH}（请确认 REPO_RAW_URL 已指向有效地址）。${PLAIN}"
+    fi
+}
+
+update_self() {
+    require_root || return 1
+
+    echo -e "${CYAN}正在从远程仓库拉取最新版脚本：${REPO_RAW_URL}${PLAIN}"
+    local tmp_script
+    tmp_script="$(mktemp)" || {
+        echo -e "${RED}创建临时文件失败。${PLAIN}"
+        return 1
+    }
+
+    if ! download_script_to_temp "$tmp_script"; then
+        rm -f "$tmp_script"
+        return 1
+    fi
+
+    local remote_ver
+    remote_ver="$(sed -n 's/^SCRIPT_VERSION="\(.*\)"$/\1/p' "$tmp_script" | head -n 1)"
+    if [[ -z "$remote_ver" ]]; then
+        echo -e "${RED}错误：无法从下载的脚本中解析 SCRIPT_VERSION，已放弃覆盖。${PLAIN}"
+        rm -f "$tmp_script"
+        return 1
+    fi
+
+    if [[ "$remote_ver" == "$SCRIPT_VERSION" ]]; then
+        echo -e "${GREEN}当前已是最新版本 (${SCRIPT_VERSION})，无需更新。${PLAIN}"
+        rm -f "$tmp_script"
+        return 0
+    fi
+
+    # 仅允许升级（remote_ver > SCRIPT_VERSION），防止远端旧版本覆盖降级
+    if [[ "$(printf '%s\n%s\n' "$SCRIPT_VERSION" "$remote_ver" | sort -V | tail -n 1)" != "$remote_ver" ]]; then
+        echo -e "${YELLOW}提示：远程版本 (${remote_ver}) 低于当前本地版本 (${SCRIPT_VERSION})，已跳过更新以防降级。${PLAIN}"
+        rm -f "$tmp_script"
+        return 0
+    fi
+
+    echo -e "${CYAN}发现新版本：当前 ${YELLOW}${SCRIPT_VERSION}${CYAN} -> 远程 ${GREEN}${remote_ver}${PLAIN}"
+    local update_confirm=""
+    read_menu_choice "确认覆盖更新 ${SHORTCUT_PATH} 并重启菜单？[y/N]: " update_confirm || update_confirm="N"
+    case "$update_confirm" in
+        y|Y) ;;
+        *)
+            echo -e "${YELLOW}已取消更新。${PLAIN}"
+            rm -f "$tmp_script"
+            return 0
+            ;;
+    esac
+
+    if [[ -f "$SHORTCUT_PATH" ]]; then
+        cp -a "$SHORTCUT_PATH" "${SHORTCUT_PATH}.bak" 2>/dev/null || true
+    fi
+
+    if ! install -m 755 "$tmp_script" "$SHORTCUT_PATH"; then
+        rm -f "$tmp_script"
+        echo -e "${RED}覆盖更新 ${SHORTCUT_PATH} 失败。${PLAIN}"
+        return 1
+    fi
+    rm -f "$tmp_script"
+
+    echo -e "${GREEN}脚本已更新至 v${remote_ver}（旧版已备份至 ${SHORTCUT_PATH}.bak），正在重启菜单...${PLAIN}"
+    exec "$SHORTCUT_PATH"
+}
+
+# ==============================================================================
+# 1. 检测类 - 功能实现
+# 说明：所有第三方测速/检测脚本均使用独立子 Shell 隔离执行
+# ==============================================================================
+
+# 1.1 IP 质量体检（三级子菜单）
+check_ip_quality_checkplace() {
+    require_root || return 1
+    echo -e "${CYAN}[1.1.1] 正在运行 Check.Place 网络质量 / IP 体检脚本...${PLAIN}"
+    run_remote_script "1.1.1 Check.Place 体检" "https://Check.Place" -I
+}
+
+check_ip_quality_iplense() {
+    require_root || return 1
+    echo -e "${CYAN}[1.1.2] 正在运行 iplense 检测...${PLAIN}"
+    run_remote_script "1.1.2 iplense 检测" "https://iplense.cc/cli" -l zh -4
+}
+
+check_ip_quality() {
+    while true; do
+        echo ""
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo -e "${CYAN}          1.1 IP 质量体检 菜单          ${PLAIN}"
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo "  1. 网络质量 / IP 体检脚本 (Check.Place)"
+        echo "  2. iplense 检测 (中文 / IPv4)"
+        echo "----------------------------------------"
+        echo "  0. 返回检测类菜单"
+        echo -e "${CYAN}========================================${PLAIN}"
+        local ip_choice=""
+        read_menu_choice "请输入选项 [0-2]: " ip_choice || return 0
+
+        case "$ip_choice" in
+            1)
+                run_or_preview "1.1.1 网络质量 / IP 体检脚本 (Check.Place)" check_ip_quality_checkplace
+                pause_and_continue
+                ;;
+            2)
+                run_or_preview "1.1.2 iplense 检测 (中文 / IPv4)" check_ip_quality_iplense
+                pause_and_continue
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0-2 之间的数字。${PLAIN}"
+                ;;
+        esac
+    done
+}
+
+# 1.2 融合怪测试
+check_ecs() {
+    require_root || return 1
+    echo -e "${CYAN}[1.2] 正在运行融合怪测试 (ecs.sh)...${PLAIN}"
+    run_remote_script "1.2 融合怪测试" "https://gitlab.com/spiritysdx/za/-/raw/main/ecs.sh"
+}
+
+# 1.3 NQ 测试
+check_nq() {
+    require_root || return 1
+    echo -e "${CYAN}[1.3] 正在运行 NodeQuality (NQ) 测试...${PLAIN}"
+    run_remote_script "1.3 NQ 测试" "https://run.NodeQuality.com"
+}
+
+# 1.4 TQ 测试
+check_tq() {
+    require_root || return 1
+    echo -e "${CYAN}[1.4] 正在运行 TcpQuality (TQ) 测试...${PLAIN}"
+    run_remote_script "1.4 TQ 测试" "https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh"
+}
+
+# 1.5 北京地区测速
+check_beijing_speed() {
+    require_root || return 1
+    echo -e "${CYAN}[1.5] 正在运行北京地区测速...${PLAIN}"
+    run_remote_script "1.5 北京地区测速" "https://sq.yolo2.cc/run" -i
+}
+
+# ==============================================================================
+# 2. 配置类 - 功能实现
+# ==============================================================================
+
+# 2.1 一键安装常用依赖
+config_install_deps() {
+    require_root || return 1
+
+    echo -e "${CYAN}[2.1] 正在更新软件源并安装常用依赖...${PLAIN}"
+    if ! apt-get update; then
+        echo -e "${RED}apt-get update 执行失败，请检查网络或软件源配置。${PLAIN}"
+        return 1
+    fi
+
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y curl bash wget tcpdump sudo ca-certificates; then
+        echo -e "${RED}依赖安装过程中出现错误。${PLAIN}"
+        return 1
+    fi
+
+    echo ""
+    echo -e "${CYAN}正在校验已安装依赖：${PLAIN}"
+    local cmd
+    for cmd in curl bash wget tcpdump sudo; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+            echo -e "  ${GREEN}[OK]${PLAIN} ${cmd} -> $(command -v "$cmd")"
+        else
+            echo -e "  ${RED}[缺失]${PLAIN} ${cmd}"
+        fi
+    done
+
+    if dpkg -s ca-certificates >/dev/null 2>&1; then
+        echo -e "  ${GREEN}[OK]${PLAIN} ca-certificates (已安装)"
+    else
+        echo -e "  ${RED}[缺失]${PLAIN} ca-certificates"
+    fi
+}
+
+# 2.2 一键修改 SSH 端口（两阶段双保险防锁死）
+config_change_ssh_port() {
+    require_root || return 1
+
+    if ! command -v sshd >/dev/null 2>&1; then
+        echo -e "${RED}错误：未找到 sshd 命令，请确认已安装 openssh-server。${PLAIN}"
+        return 1
+    fi
+
+    local old_ports=()
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && old_ports+=("$line")
+    done < <(sshd -T 2>/dev/null | grep -i '^port ' | awk '{print $2}')
+
+    if [[ ${#old_ports[@]} -eq 0 ]]; then
+        echo -e "${RED}无法读取当前生效的 SSH 端口，请检查 sshd 配置状态。${PLAIN}"
+        return 1
+    fi
+
+    echo -e "${CYAN}[2.2] 当前实际生效的 SSH 端口：${GREEN}${old_ports[*]}${PLAIN}"
+    local new_port=""
+    read_menu_choice "请输入新的 SSH 端口号 [1-65535]（直接回车取消）: " new_port || return 0
+    if [[ -z "$new_port" ]]; then
+        echo -e "${YELLOW}已取消修改 SSH 端口。${PLAIN}"
+        return 0
+    fi
+
+    if [[ ! "$new_port" =~ ^[1-9][0-9]*$ ]] || (( new_port < 1 || new_port > 65535 )); then
+        echo -e "${RED}输入无效：端口号必须为 1~65535 之间的纯数字。${PLAIN}"
+        return 1
+    fi
+
+    local p
+    for p in "${old_ports[@]}"; do
+        if [[ "$new_port" == "$p" ]]; then
+            echo -e "${RED}输入无效：新端口 ${new_port} 与当前生效端口相同。${PLAIN}"
+            return 1
+        fi
+    done
+
+    # 预检目标 TCP 端口是否已被其他进程占用
+    if command -v ss >/dev/null 2>&1; then
+        if ss -lnt 2>/dev/null | awk 'NR>1 {print $4}' | grep -qE "[:.]${new_port}\$"; then
+            echo -e "${RED}错误：TCP 端口 ${new_port} 已被本机其他服务占用，已终止操作（未修改任何配置）。${PLAIN}"
+            return 1
+        fi
+    fi
+
+    # 备份原配置并注册中断信号自动回滚
+    local backup_dir
+    backup_dir="$(backup_ssh_configs)" || {
+        echo -e "${RED}备份 SSH 配置文件失败，已终止操作。${PLAIN}"
+        return 1
+    }
+    _SSH_ABORT=0
+    _SSH_ACTIVE_BACKUP_DIR="$backup_dir"
+    trap 'ssh_trap_rollback' INT TERM HUP
+
+    # ---------- 第一阶段：双端口并行测试 ----------
+    echo -e "${CYAN}第一阶段：正在开启新旧双端口并行监听 (${old_ports[*]} + ${new_port})...${PLAIN}"
+    if ! set_ssh_ports "${old_ports[@]}" "$new_port"; then
+        [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+        echo -e "${RED}写入 SSH 配置失败，正在自动回滚...${PLAIN}"
+        restore_ssh_configs "$backup_dir"
+        trap - INT TERM HUP
+        rm -rf "$backup_dir"
+        _SSH_ACTIVE_BACKUP_DIR=""
+        return 1
+    fi
+    [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+
+    if ! sshd -t 2>&1; then
+        [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+        echo -e "${RED}sshd -t 语法校验失败，正在自动回滚至原配置...${PLAIN}"
+        restore_ssh_configs "$backup_dir"
+        trap - INT TERM HUP
+        rm -rf "$backup_dir"
+        _SSH_ACTIVE_BACKUP_DIR=""
+        return 1
+    fi
+    [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+
+    if ! reload_or_restart_ssh_service; then
+        [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+        echo -e "${RED}重载/重启 SSH 服务失败，正在自动回滚至原配置...${PLAIN}"
+        restore_ssh_configs "$backup_dir"
+        reload_or_restart_ssh_service
+        trap - INT TERM HUP
+        rm -rf "$backup_dir"
+        _SSH_ACTIVE_BACKUP_DIR=""
+        return 1
+    fi
+    [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+
+    echo ""
+    echo -e "${YELLOW}================================================================${PLAIN}"
+    echo -e "${YELLOW}【重要提示】新端口 (${new_port}) 已临时开启，当前旧端口 (${old_ports[*]}) 仍保持连接。${PLAIN}"
+    echo -e "${YELLOW}请不要关闭当前窗口，立即新开一个终端使用新端口测试 SSH 登录！${PLAIN}"
+    echo -e "${YELLOW}（若配置了云厂商安全组或本机防火墙，请确保已放行端口 ${new_port}）${PLAIN}"
+    echo -e "${YELLOW}================================================================${PLAIN}"
+    echo ""
+
+    # ---------- 第二阶段：人工确认与清理/回滚 ----------
+    local confirm=""
+    read_menu_choice "新端口测试登录是否成功？确认删除旧端口并保存请按 y，取消并回退请按 N [y/N]: " confirm || confirm="N"
+    [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+
+    case "$confirm" in
+        y|Y)
+            echo -e "${CYAN}第二阶段：正在清理旧端口，仅保留新端口 ${new_port}...${PLAIN}"
+            if ! set_ssh_ports "$new_port" || ! sshd -t 2>&1 || ! reload_or_restart_ssh_service; then
+                [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+                echo -e "${RED}收口阶段校验或重载失败，正在完整回滚至原配置...${PLAIN}"
+                restore_ssh_configs "$backup_dir"
+                reload_or_restart_ssh_service
+                trap - INT TERM HUP
+                rm -rf "$backup_dir"
+                _SSH_ACTIVE_BACKUP_DIR=""
+                return 1
+            fi
+            [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+            trap - INT TERM HUP
+            rm -rf "$backup_dir"
+            _SSH_ACTIVE_BACKUP_DIR=""
+            echo -e "${GREEN}SSH 端口修改完成！当前最终生效端口：${PLAIN}"
+            sshd -T 2>/dev/null | grep -i '^port '
+            ;;
+        *)
+            echo -e "${YELLOW}正在从备份完整还原 SSH 配置文件...${PLAIN}"
+            restore_ssh_configs "$backup_dir"
+            reload_or_restart_ssh_service
+            trap - INT TERM HUP
+            rm -rf "$backup_dir"
+            _SSH_ACTIVE_BACKUP_DIR=""
+            echo -e "${GREEN}已取消操作并回退至原端口。${PLAIN}"
+            sshd -T 2>/dev/null | grep -i '^port '
+            ;;
+    esac
+}
+
+# 2.3 一键切换 SSH 密码/密钥登录（两阶段双保险防锁死）
+config_toggle_ssh_auth() {
+    require_root || return 1
+
+    if ! command -v sshd >/dev/null 2>&1; then
+        echo -e "${RED}错误：未找到 sshd 命令，请确认已安装 openssh-server。${PLAIN}"
+        return 1
+    fi
+
+    echo -e "${CYAN}[2.3] 当前实际生效的 SSH 登录认证状态：${PLAIN}"
+    sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication|kbdinteractiveauthentication) '
+    echo ""
+    echo "请选择目标登录模式："
+    echo "  1. 切换为仅密钥登录（安全模式：先双开测试，确认后再关密码）"
+    echo "  2. 仅开启密码登录（关闭密钥）"
+    echo "  3. 同时开启密码 + 密钥登录"
+    echo "  0. 返回上一级"
+    local auth_choice=""
+    read_menu_choice "请输入选项 [0-3]: " auth_choice || return 0
+
+    local cur_root_login
+    cur_root_login="$(sshd -T 2>/dev/null | awk 'tolower($1)=="permitrootlogin" {print tolower($2); exit}')"
+
+    local target_pass=""
+    local target_pubkey=""
+    local target_root_login=""
+    local need_two_stage=0
+
+    case "$auth_choice" in
+        1)
+            target_pass="no"
+            target_pubkey="yes"
+            need_two_stage=1
+            # 仅当当前为 yes 时收紧为 prohibit-password；若原为 no 则保持 no，绝不放松权限
+            if [[ "$cur_root_login" == "yes" ]]; then
+                target_root_login="prohibit-password"
+                echo -e "${CYAN}提示：当前 PermitRootLogin 为 yes，确认收口时将同步收紧为 prohibit-password（仅允许 root 密钥登录）。${PLAIN}"
+            fi
+            ;;
+        2)
+            target_pass="yes"
+            target_pubkey="no"
+            need_two_stage=1
+            ;;
+        3)
+            target_pass="yes"
+            target_pubkey="yes"
+            need_two_stage=0
+            ;;
+        0)
+            return 0
+            ;;
+        *)
+            echo -e "${RED}无效输入，操作已取消。${PLAIN}"
+            return 1
+            ;;
+    esac
+
+    # 若选择关闭密码登录，先检测 authorized_keys 是否存在且非空
+    if [[ "$auth_choice" == "1" ]]; then
+        local has_valid_key=0
+        local check_files=("/root/.ssh/authorized_keys")
+        if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+            local sudo_home
+            sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)"
+            if [[ -n "$sudo_home" ]]; then
+                check_files+=("${sudo_home}/.ssh/authorized_keys")
+            fi
+        fi
+
+        local kf
+        for kf in "${check_files[@]}"; do
+            if [[ -s "$kf" ]] && grep -qE '^[[:space:]]*[^#[:space:]]' "$kf"; then
+                has_valid_key=1
+                echo -e "${GREEN}已检测到有效公钥文件：${kf}${PLAIN}"
+            fi
+        done
+
+        if [[ $has_valid_key -eq 0 ]]; then
+            echo -e "${RED}警告拦截：未在 ${check_files[*]} 中检测到有效的非空公钥！${PLAIN}"
+            echo -e "${RED}为防止 SSH 锁死，已拒绝关闭密码登录。请先配置好公钥后再试。${PLAIN}"
+            return 1
+        fi
+    fi
+
+    # 若开启密码登录（选项 2 或 3），检查当前 PermitRootLogin 是否会拦截 root 密码登录
+    if [[ "$auth_choice" == "2" || "$auth_choice" == "3" ]]; then
+        if [[ "$cur_root_login" != "yes" ]]; then
+            echo -e "${YELLOW}提示：当前 PermitRootLogin 生效值为 '${cur_root_login:-prohibit-password}'，将阻止 root 用户使用密码登录。${PLAIN}"
+            local root_pw_confirm=""
+            read_menu_choice "是否一并将 PermitRootLogin 设为 yes 以允许 root 密码登录？[y/N]: " root_pw_confirm || root_pw_confirm="N"
+            case "$root_pw_confirm" in
+                y|Y)
+                    target_root_login="yes"
+                    ;;
+            esac
+        fi
+    fi
+
+    # 完整备份主配置及 .d/*.conf，并注册中断回滚
+    local backup_dir
+    backup_dir="$(backup_ssh_configs)" || {
+        echo -e "${RED}备份 SSH 配置文件失败，已终止操作。${PLAIN}"
+        return 1
+    }
+    _SSH_ABORT=0
+    _SSH_ACTIVE_BACKUP_DIR="$backup_dir"
+    trap 'ssh_trap_rollback' INT TERM HUP
+
+    # 若选择 3（同时开启密码 + 密钥登录），无需关闭旧方式，直接生效
+    if [[ $need_two_stage -eq 0 ]]; then
+        echo -e "${CYAN}正在同时开启密码登录与密钥登录...${PLAIN}"
+        local apply_ok=1
+        set_ssh_auth_options "yes" "yes" || apply_ok=0
+        if [[ $apply_ok -eq 1 && -n "$target_root_login" ]]; then
+            set_ssh_root_login "$target_root_login" || apply_ok=0
+        fi
+        if [[ $apply_ok -eq 0 ]] || ! sshd -t 2>&1 || ! reload_or_restart_ssh_service; then
+            [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+            echo -e "${RED}配置校验或重载失败，正在自动回滚...${PLAIN}"
+            restore_ssh_configs "$backup_dir"
+            reload_or_restart_ssh_service
+            trap - INT TERM HUP
+            rm -rf "$backup_dir"
+            _SSH_ACTIVE_BACKUP_DIR=""
+            return 1
+        fi
+        [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+        trap - INT TERM HUP
+        rm -rf "$backup_dir"
+        _SSH_ACTIVE_BACKUP_DIR=""
+        echo -e "${GREEN}设置成功！当前最终生效状态：${PLAIN}"
+        sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication) '
+        return 0
+    fi
+
+    # ---------- 第一阶段：过渡双开 ----------
+    echo -e "${CYAN}第一阶段：正在临时同时开启密码登录与密钥登录...${PLAIN}"
+    local stage1_ok=1
+    set_ssh_auth_options "yes" "yes" || stage1_ok=0
+    if [[ $stage1_ok -eq 1 && "$target_root_login" == "yes" ]]; then
+        set_ssh_root_login "yes" || stage1_ok=0
+    fi
+    if [[ $stage1_ok -eq 0 ]] || ! sshd -t 2>&1 || ! reload_or_restart_ssh_service; then
+        [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+        echo -e "${RED}第一阶段配置校验或重载失败，正在自动回滚...${PLAIN}"
+        restore_ssh_configs "$backup_dir"
+        reload_or_restart_ssh_service
+        trap - INT TERM HUP
+        rm -rf "$backup_dir"
+        _SSH_ACTIVE_BACKUP_DIR=""
+        return 1
+    fi
+    [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+
+    echo ""
+    echo -e "${YELLOW}================================================================${PLAIN}"
+    echo -e "${YELLOW}【重要提示】目标登录方式已临时开启，原登录方式仍保留。${PLAIN}"
+    echo -e "${YELLOW}请不要关闭当前窗口，新开终端测试新方式登录是否成功！${PLAIN}"
+    echo -e "${YELLOW}================================================================${PLAIN}"
+    echo ""
+
+    # ---------- 第二阶段：人工确认与收口/回滚 ----------
+    local confirm=""
+    read_menu_choice "新登录方式测试是否成功？确认关闭旧登录方式并保存请按 y，取消并回退请按 N [y/N]: " confirm || confirm="N"
+    [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+
+    case "$confirm" in
+        y|Y)
+            echo -e "${CYAN}第二阶段：正在收口配置 (PasswordAuthentication=${target_pass}, PubkeyAuthentication=${target_pubkey}${target_root_login:+, PermitRootLogin=${target_root_login}})...${PLAIN}"
+            local stage2_ok=1
+            set_ssh_auth_options "$target_pass" "$target_pubkey" || stage2_ok=0
+            if [[ $stage2_ok -eq 1 && -n "$target_root_login" ]]; then
+                set_ssh_root_login "$target_root_login" || stage2_ok=0
+            fi
+            if [[ $stage2_ok -eq 0 ]] || ! sshd -t 2>&1 || ! reload_or_restart_ssh_service; then
+                [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+                echo -e "${RED}收口阶段校验或重载失败，正在完整回滚至原配置...${PLAIN}"
+                restore_ssh_configs "$backup_dir"
+                reload_or_restart_ssh_service
+                trap - INT TERM HUP
+                rm -rf "$backup_dir"
+                _SSH_ACTIVE_BACKUP_DIR=""
+                return 1
+            fi
+            [[ "$_SSH_ABORT" -eq 1 ]] && return 130
+            trap - INT TERM HUP
+            rm -rf "$backup_dir"
+            _SSH_ACTIVE_BACKUP_DIR=""
+            echo -e "${GREEN}SSH 登录认证方式修改完成！当前最终生效状态：${PLAIN}"
+            sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication) '
+            ;;
+        *)
+            echo -e "${YELLOW}正在从备份完整还原所有 SSH 配置文件...${PLAIN}"
+            restore_ssh_configs "$backup_dir"
+            reload_or_restart_ssh_service
+            trap - INT TERM HUP
+            rm -rf "$backup_dir"
+            _SSH_ACTIVE_BACKUP_DIR=""
+            echo -e "${GREEN}已取消操作并完全回退。${PLAIN}"
+            sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication) '
+            ;;
+    esac
+}
+
+# 2.4 一键设定定时重启
+config_scheduled_reboot() {
+    require_root || return 1
+
+    if [[ ! -f /etc/crontab ]]; then
+        echo -e "${RED}未检测到 /etc/crontab，请确认系统已安装 cron 服务（apt-get install -y cron）。${PLAIN}"
+        return 1
+    fi
+
+    echo -e "${CYAN}[2.4] 定时重启管理：${PLAIN}"
+    echo "  1. 设置每日定时重启"
+    echo "  2. 查看当前定时重启任务"
+    echo "  3. 清除定时重启任务"
+    echo "  0. 返回上一级"
+    local cron_choice=""
+    read_menu_choice "请输入选项 [0-3]: " cron_choice || return 0
+
+    case "$cron_choice" in
+        1)
+            local reboot_time=""
+            read_menu_choice "请输入每日定时重启时间（HH:MM，例如 04:30）: " reboot_time || return 0
+            if [[ ! "$reboot_time" =~ ^([01]?[0-9]|2[0-3]):([0-5][0-9])$ ]]; then
+                echo -e "${RED}时间格式无效，请输入正确的 24 小时制 HH:MM 格式（00:00 ~ 23:59）。${PLAIN}"
+                return 1
+            fi
+
+            local hour minute tmp_cron reboot_bin
+            hour=$((10#${BASH_REMATCH[1]}))
+            minute=$((10#${BASH_REMATCH[2]}))
+            reboot_bin="$(command -v reboot 2>/dev/null || echo /usr/sbin/reboot)"
+
+            tmp_cron="$(mktemp)" || return 1
+            grep -vF "$REBOOT_CRON_TAG" /etc/crontab > "$tmp_cron" || true
+            printf "%d %d * * * root %s %s\n" "$minute" "$hour" "$reboot_bin" "$REBOOT_CRON_TAG" >> "$tmp_cron"
+            cat "$tmp_cron" > /etc/crontab
+            rm -f "$tmp_cron"
+
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl enable --now cron >/dev/null 2>&1 \
+                    || echo -e "${YELLOW}警告：cron 服务启用或启动失败，定时重启可能不生效，请手动执行 systemctl status cron 检查。${PLAIN}"
+            fi
+
+            printf "${GREEN}已设置每日 %02d:%02d 自动重启（已写入 /etc/crontab，旧标记任务已自动清理）。${PLAIN}\n" "$hour" "$minute"
+            ;;
+        2)
+            local existing
+            existing="$(grep -F "$REBOOT_CRON_TAG" /etc/crontab 2>/dev/null || true)"
+            if [[ -n "$existing" ]]; then
+                echo -e "${GREEN}当前定时重启任务：${PLAIN}"
+                echo "  $existing"
+            else
+                echo -e "${YELLOW}当前未设置定时重启任务。${PLAIN}"
+            fi
+            ;;
+        3)
+            if grep -qF "$REBOOT_CRON_TAG" /etc/crontab 2>/dev/null; then
+                local tmp_cron
+                tmp_cron="$(mktemp)" || return 1
+                grep -vF "$REBOOT_CRON_TAG" /etc/crontab > "$tmp_cron" || true
+                cat "$tmp_cron" > /etc/crontab
+                rm -f "$tmp_cron"
+                echo -e "${GREEN}已清除定时重启任务。${PLAIN}"
+            else
+                echo -e "${YELLOW}当前未发现由本脚本设置的定时重启任务，无需清除。${PLAIN}"
+            fi
+            ;;
+        0)
+            return 0
+            ;;
+        *)
+            echo -e "${RED}无效输入，操作已取消。${PLAIN}"
+            return 1
+            ;;
+    esac
+}
+
+# ==============================================================================
+# 3. 系统类 - 功能实现
+# ==============================================================================
+
+# 3.1 Debian 漏洞修补与系统升级
+system_patch_and_upgrade() {
+    require_root || return 1
+
+    echo -e "${CYAN}[3.1] 正在执行 Debian 系统与漏洞补丁升级...${PLAIN}"
+    if ! apt-get update; then
+        echo -e "${RED}apt-get update 执行失败，请检查网络或软件源配置。${PLAIN}"
+        return 1
+    fi
+
+    if ! DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"; then
+        echo -e "${RED}apt-get full-upgrade 执行失败。${PLAIN}"
+        return 1
+    fi
+
+    if ! DEBIAN_FRONTEND=noninteractive apt-get autoremove -y; then
+        echo -e "${YELLOW}apt-get autoremove 执行时出现警告，请留意上方输出。${PLAIN}"
+    fi
+
+    echo ""
+    echo -e "${YELLOW}================================================================${PLAIN}"
+    echo -e "${YELLOW}【提示】系统与内核补丁更新完成，建议立即重启以使新内核生效。${PLAIN}"
+    echo -e "${YELLOW}================================================================${PLAIN}"
+    local reboot_confirm=""
+    read_menu_choice "是否立即重启服务器？[y/N]: " reboot_confirm || reboot_confirm="N"
+    case "$reboot_confirm" in
+        y|Y)
+            echo -e "${GREEN}正在重启服务器...${PLAIN}"
+            reboot
+            ;;
+        *)
+            echo -e "${CYAN}已暂缓重启，返回菜单。请稍后择机手动重启。${PLAIN}"
+            ;;
+    esac
+}
+
+# 3.2 安装并配置 nftables 端口转发（兼容单/多公网 IP 的 UDP 端口跳跃）
+system_nftables_forward() {
+    require_root || return 1
+
+    echo -e "${CYAN}[3.2] 正在安装并启用 nftables...${PLAIN}"
+    if ! apt-get update || ! DEBIAN_FRONTEND=noninteractive apt-get install -y nftables; then
+        echo -e "${RED}nftables 安装失败，请检查网络或软件源配置。${PLAIN}"
+        return 1
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        if ! systemctl enable --now nftables; then
+            echo -e "${YELLOW}警告：systemctl enable --now nftables 执行异常，请稍后检查服务状态。${PLAIN}"
+        fi
+    fi
+
+    echo ""
+    # 1. 输入入站跳跃端口范围
+    local port_range=""
+    read_menu_choice "请输入入站跳跃端口范围（格式如 60000-65000，直接回车取消）: " port_range || return 0
+    if [[ -z "$port_range" ]]; then
+        echo -e "${YELLOW}已取消配置。${PLAIN}"
+        return 0
+    fi
+
+    if [[ ! "$port_range" =~ ^([1-9][0-9]*)-([1-9][0-9]*)$ ]]; then
+        echo -e "${RED}格式无效：端口范围必须为 起始端口-结束端口（例如 60000-65000）。${PLAIN}"
+        return 1
+    fi
+
+    local start_port="${BASH_REMATCH[1]}"
+    local end_port="${BASH_REMATCH[2]}"
+    if (( start_port < 1 || start_port > 65535 || end_port < 1 || end_port > 65535 || start_port >= end_port )); then
+        echo -e "${RED}范围无效：端口均需在 1~65535 之间，且起始端口必须小于结束端口。${PLAIN}"
+        return 1
+    fi
+
+    # 2. 输入本地监听目标端口
+    local target_port=""
+    read_menu_choice "请输入本地监听目标端口（格式如 1443）: " target_port || return 0
+    if [[ ! "$target_port" =~ ^[1-9][0-9]*$ ]] || (( target_port < 1 || target_port > 65535 )); then
+        echo -e "${RED}输入无效：目标端口必须为 1~65535 之间的纯数字。${PLAIN}"
+        return 1
+    fi
+
+    # 3. 输入可选目标公网 IPv4
+    local target_ip=""
+    read_menu_choice "请输入需要绑定的目标公网 IPv4 地址（直接回车则默认对本机所有 IP 生效）: " target_ip || return 0
+    local nat_rule=""
+    if [[ -z "$target_ip" ]]; then
+        nat_rule="udp dport ${start_port}-${end_port} counter redirect to :${target_port}"
+        echo -e "${CYAN}将生成通用转发规则（对本机所有 IPv4/IPv6 生效）：${nat_rule}${PLAIN}"
+    else
+        if ! is_valid_ipv4 "$target_ip"; then
+            echo -e "${RED}输入无效：${target_ip} 不是合法的 IPv4 地址。${PLAIN}"
+            return 1
+        fi
+        nat_rule="ip daddr ${target_ip} udp dport ${start_port}-${end_port} counter redirect to :${target_port}"
+        echo -e "${CYAN}将生成精准 IPv4 转发规则：${nat_rule}${PLAIN}"
+    fi
+
+    # 写入独立规则文件 /etc/nftables.d/hy2_nat.nft
+    mkdir -p /etc/nftables.d || {
+        echo -e "${RED}创建目录 /etc/nftables.d 失败。${PLAIN}"
+        return 1
+    }
+
+    local rule_file="/etc/nftables.d/hy2_nat.nft"
+    cat > "$rule_file" <<EOF
+# Managed by debian12menu.sh - UDP Port Hopping NAT
+table inet hy2_nat
+delete table inet hy2_nat
+
+table inet hy2_nat {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        ${nat_rule}
+    }
+}
+EOF
+
+    # 检查并维护主配置文件 /etc/nftables.conf 并确保开机自启（不破坏原有规则）
+    local main_conf="/etc/nftables.conf"
+    ensure_nftables_main_conf || return 1
+
+    # 语法预检并加载生效
+    echo -e "${CYAN}正在执行 nftables 语法预检 (nft -c -f ${main_conf})...${PLAIN}"
+    if ! nft -c -f "$main_conf"; then
+        echo -e "${RED}nftables 语法校验失败，规则未应用，请检查 ${main_conf} 与 ${rule_file}。${PLAIN}"
+        return 1
+    fi
+
+    if ! nft -f "$main_conf"; then
+        echo -e "${RED}应用 nftables 规则失败。${PLAIN}"
+        return 1
+    fi
+
+    echo -e "${GREEN}nftables 端口转发配置成功并已立即生效！当前 table inet hy2_nat 规则如下：${PLAIN}"
+    echo "----------------------------------------"
+    nft list table inet hy2_nat
+    echo "----------------------------------------"
+}
+
+# ==============================================================================
+# 4. 常用软件类 - 功能实现
+# 说明：所有第三方脚本均通过独立子进程调用，保留其原厂快捷指令（pf / singbox / x-ui）
+# ==============================================================================
+
+# 4.1 Realm 转发
+software_realm() {
+    require_root || return 1
+    echo -e "${CYAN}[4.1] 正在调用 Realm (xwPF) 原厂安装脚本...${PLAIN}"
+    if run_remote_script "4.1 Realm 转发" "https://raw.githubusercontent.com/zywe03/realm-xwPF/main/xwPF.sh" install; then
+        echo ""
+        echo -e "${YELLOW}================================================================${PLAIN}"
+        echo -e "${YELLOW}【提示】Realm 安装/操作已结束。后续可直接在终端输入 pf 呼出 Realm 管理菜单。${PLAIN}"
+        echo -e "${YELLOW}================================================================${PLAIN}"
+    fi
+}
+
+# 4.2 Sing-box
+software_singbox() {
+    require_root || return 1
+    echo -e "${CYAN}[4.2] 正在调用 Sing-box 原厂管理脚本...${PLAIN}"
+    if run_remote_script "4.2 Sing-box" "https://raw.githubusercontent.com/SpeedupMaster/sing-box/main/sing-box.sh"; then
+        echo ""
+        echo -e "${YELLOW}================================================================${PLAIN}"
+        echo -e "${YELLOW}【提示】Sing-box 操作已结束。后续可直接在终端输入 singbox 呼出 Sing-box 管理菜单。${PLAIN}"
+        echo -e "${YELLOW}================================================================${PLAIN}"
+    fi
+}
+
+# 4.3 3x-ui 安装（指定 v3.10.2）
+software_3xui_install() {
+    require_root || return 1
+    echo -e "${CYAN}[4.3] 正在安装 3x-ui (v3.10.2)...${PLAIN}"
+    if run_remote_script "4.3 3x-ui 安装" "https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh" v3.10.2; then
+        echo ""
+        echo -e "${YELLOW}================================================================${PLAIN}"
+        echo -e "${YELLOW}【提示】3x-ui 安装/操作已结束。后续可直接在终端输入 x-ui 呼出 3x-ui 面板管理菜单。${PLAIN}"
+        echo -e "${YELLOW}================================================================${PLAIN}"
+    fi
+}
+
+# 4.4 3x-ui 修改监听 IP
+software_3xui_listen_ip() {
+    require_root || return 1
+
+    if [[ ! -x /usr/local/x-ui/x-ui ]]; then
+        echo -e "${RED}错误：未检测到 /usr/local/x-ui/x-ui，请先执行 [4.3 3x-ui 安装]。${PLAIN}"
+        return 1
+    fi
+
+    echo -e "${CYAN}[4.4] 3x-ui 监听 IP 管理${PLAIN}"
+    local xui_choice=""
+    read_menu_choice "1 = 设置指定监听 IP, 2 = 清除监听 IP (恢复 0.0.0.0), 0 = 取消返回: " xui_choice || return 0
+
+    case "$xui_choice" in
+        1)
+            local ip=""
+            read_menu_choice "请输入要绑定的 IPv4 监听地址: " ip || return 0
+            if ! is_valid_ipv4 "$ip"; then
+                echo -e "${RED}输入无效：${ip} 不是合法的 IPv4 地址，操作已取消。${PLAIN}"
+                return 1
+            fi
+            if ! /usr/local/x-ui/x-ui setting -listenIP "$ip"; then
+                echo -e "${RED}设置监听 IP 失败。${PLAIN}"
+                return 1
+            fi
+            echo -e "${GREEN}已将 3x-ui 监听 IP 设置为 ${ip}。${PLAIN}"
+            ;;
+        2)
+            if ! /usr/local/x-ui/x-ui setting -listenIP 0.0.0.0; then
+                echo -e "${RED}清除监听 IP 失败。${PLAIN}"
+                return 1
+            fi
+            echo -e "${GREEN}已清除指定监听 IP，恢复为 0.0.0.0。${PLAIN}"
+            ;;
+        *)
+            echo -e "${YELLOW}已取消操作并返回。${PLAIN}"
+            return 0
+            ;;
+    esac
+
+    echo -e "${CYAN}正在重启 x-ui 服务以使配置生效...${PLAIN}"
+    if systemctl restart x-ui; then
+        echo -e "${GREEN}x-ui 服务已重启，当前配置与运行状态：${PLAIN}"
+        echo "----------------------------------------"
+        /usr/local/x-ui/x-ui setting -show true 2>/dev/null || true
+        echo "服务状态: $(systemctl is-active x-ui 2>/dev/null || echo unknown)"
+        echo "----------------------------------------"
+    else
+        echo -e "${RED}重启 x-ui 服务失败，请运行 systemctl status x-ui 排查。${PLAIN}"
+        return 1
+    fi
+}
+
+# 4.5 IP 净化 - 中枢
+software_ip_purify_hub() {
+    require_root || return 1
+    echo -e "${CYAN}[4.5] 正在调用 IP-Sentinel 中枢安装脚本...${PLAIN}"
+    run_remote_script "4.5 IP 净化 - 中枢" "https://raw.githubusercontent.com/hotyue/IP-Sentinel/main/master/install_master.sh"
+}
+
+# 4.6 IP 净化 - 节点
+software_ip_purify_node() {
+    require_root || return 1
+    echo -e "${CYAN}[4.6] 正在调用 IP-Sentinel 节点安装脚本...${PLAIN}"
+    run_remote_script "4.6 IP 净化 - 节点" "https://raw.githubusercontent.com/hotyue/IP-Sentinel/main/install.sh"
+}
+
+# 4.7 WireGuard 隧道配置助手（辅助子函数）
+wg_install_pkg() {
+    require_root || return 1
+
+    echo -e "${CYAN}正在安装 WireGuard (wireguard, wireguard-tools)...${PLAIN}"
+    if ! apt-get update || ! DEBIAN_FRONTEND=noninteractive apt-get install -y wireguard wireguard-tools; then
+        echo -e "${RED}WireGuard 安装失败，请检查网络或软件源。${PLAIN}"
+        return 1
+    fi
+
+    if command -v wg >/dev/null 2>&1; then
+        echo -e "${GREEN}WireGuard 安装成功：$(command -v wg) ($(wg --version 2>/dev/null))${PLAIN}"
+    else
+        echo -e "${RED}安装后未检测到 wg 命令，请检查系统环境。${PLAIN}"
+        return 1
+    fi
+}
+
+wg_generate_keypair() {
+    if ! command -v wg >/dev/null 2>&1; then
+        echo -e "${RED}错误：未检测到 wg 命令，请先选择 [1. 安装 WireGuard]。${PLAIN}"
+        return 1
+    fi
+
+    local priv_key pub_key
+    priv_key="$(wg genkey)" || { echo -e "${RED}生成私钥失败。${PLAIN}"; return 1; }
+    pub_key="$(printf '%s' "$priv_key" | wg pubkey)" || { echo -e "${RED}派生公钥失败。${PLAIN}"; return 1; }
+
+    echo ""
+    echo -e "${GREEN}已生成新的 WireGuard 密钥对：${PLAIN}"
+    echo "私钥 (PrivateKey - 填进本机配置): ${priv_key}"
+    echo "公钥 (PublicKey  - 发给对端配置): ${pub_key}"
+}
+
+wg_configure_wg0() {
+    require_root || return 1
+
+    if ! command -v wg >/dev/null 2>&1; then
+        echo -e "${RED}错误：未检测到 wg 命令，请先选择 [1. 安装 WireGuard]。${PLAIN}"
+        return 1
+    fi
+
+    echo ""
+    echo -e "${CYAN}请选择本机 WireGuard 节点角色：${PLAIN}"
+    echo "  1. 末节客户端节点 (含 Endpoint 与 PersistentKeepalive = 25)"
+    echo "  2. 中心服务端节点 (自动开启并持久化 net.ipv4.ip_forward=1，可选配置 NAT)"
+    echo "  0. 取消返回"
+    local wg_role=""
+    read_menu_choice "请输入选项 [0-2]: " wg_role || return 0
+
+    case "$wg_role" in
+        1|2) ;;
+        0)
+            echo -e "${YELLOW}已取消配置。${PLAIN}"
+            return 0
+            ;;
+        *)
+            echo -e "${RED}无效输入，操作已取消。${PLAIN}"
+            return 1
+            ;;
+    esac
+
+    # 1. 本机私钥（留空自动生成并带标签打印）
+    local local_priv="" local_pub=""
+    read_menu_choice "请输入本机私钥 PrivateKey（直接回车将自动生成一对新密钥）: " local_priv || return 0
+    if [[ -z "$local_priv" ]]; then
+        local_priv="$(wg genkey)" || { echo -e "${RED}自动生成私钥失败。${PLAIN}"; return 1; }
+        local_pub="$(printf '%s' "$local_priv" | wg pubkey)" || { echo -e "${RED}自动派生公钥失败。${PLAIN}"; return 1; }
+        echo -e "${GREEN}已自动生成密钥对，请妥善保存：${PLAIN}"
+        echo "私钥 (PrivateKey - 填进本机配置): ${local_priv}"
+        echo "公钥 (PublicKey  - 发给对端配置): ${local_pub}"
+    elif [[ ! "$local_priv" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+        echo -e "${RED}私钥格式无效：WireGuard 密钥应为 44 位 Base64 字符串（以 = 结尾）。${PLAIN}"
+        return 1
+    fi
+
+    # 2. 本机监听端口（强制手动输入并循环校验 1~65535）
+    local listen_port=""
+    while true; do
+        read_menu_choice "请输入本机 WireGuard 监听端口（如 56666）: " listen_port || return 0
+        if [[ "$listen_port" =~ ^[1-9][0-9]*$ ]] && (( listen_port >= 1 && listen_port <= 65535 )); then
+            break
+        fi
+        echo -e "${RED}端口无效：必须为 1~65535 之间的纯数字且不可留空，请重新输入。${PLAIN}"
+    done
+
+    # 3. 本机 WG 内网地址（严格校验 IPv4/CIDR）
+    local local_addr=""
+    while true; do
+        read_menu_choice "请输入本机 WG 内网地址（如 10.0.0.2/24）: " local_addr || return 0
+        if is_valid_ipv4_cidr "$local_addr"; then
+            break
+        fi
+        echo -e "${RED}输入无效：请填写合法的 IPv4/掩码 地址（例如 10.0.0.2/24）。${PLAIN}"
+    done
+
+    # 4. 对端公钥（严格校验 44 位 Base64）
+    local peer_pub=""
+    while true; do
+        read_menu_choice "请输入对端公钥 (PublicKey): " peer_pub || return 0
+        if [[ "$peer_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+            break
+        fi
+        echo -e "${RED}对端公钥格式无效：WireGuard 公钥应为 44 位 Base64 字符串（以 = 结尾），请重新输入。${PLAIN}"
+    done
+
+    # 5. 对端允许网段 AllowedIPs
+    local allowed_hint="10.0.0.0/24"
+    [[ "$wg_role" == "2" ]] && allowed_hint="10.0.0.2/32"
+    local peer_allowed=""
+    while true; do
+        read_menu_choice "请输入对端允许网段 AllowedIPs（如 ${allowed_hint}）: " peer_allowed || return 0
+        if [[ -n "$peer_allowed" ]]; then
+            break
+        fi
+        echo -e "${RED}AllowedIPs 不能为空，请重新输入。${PLAIN}"
+    done
+
+    # 6. 若为末节客户端节点，输入对端公网 IP:端口（支持 IPv4:端口、域名:端口、[IPv6]:端口）
+    local peer_endpoint=""
+    if [[ "$wg_role" == "1" ]]; then
+        while true; do
+            read_menu_choice "请输入对端公网 Endpoint (IP:端口，如 1.2.3.4:56666): " peer_endpoint || return 0
+            if [[ "$peer_endpoint" =~ ^([^:[:space:]]+|\[[^][:space:]]+\]):([1-9][0-9]*)$ ]] && (( BASH_REMATCH[2] >= 1 && BASH_REMATCH[2] <= 65535 )); then
+                break
+            fi
+            echo -e "${RED}Endpoint 格式无效，请输入合法的 IP:端口 或 [IPv6]:端口（端口 1~65535）。${PLAIN}"
+        done
+    fi
+
+    mkdir -p /etc/wireguard || {
+        echo -e "${RED}创建 /etc/wireguard 目录失败。${PLAIN}"
+        return 1
+    }
+
+    local wg_conf="/etc/wireguard/wg0.conf"
+    if [[ -f "$wg_conf" ]]; then
+        local wg_bak="${wg_conf}.bak.$(date +%Y%m%d%H%M%S)"
+        if cp -a "$wg_conf" "$wg_bak" && chmod 600 "$wg_bak"; then
+            echo -e "${YELLOW}已备份原 WireGuard 配置至：${wg_bak}${PLAIN}"
+        else
+            echo -e "${RED}警告：备份原配置 ${wg_conf} 失败，请留意磁盘空间或权限。${PLAIN}"
+        fi
+    fi
+
+    if [[ "$wg_role" == "1" ]]; then
+        cat > "$wg_conf" <<EOF
+[Interface]
+PrivateKey = ${local_priv}
+Address = ${local_addr}
+ListenPort = ${listen_port}
+
+[Peer]
+PublicKey = ${peer_pub}
+Endpoint = ${peer_endpoint}
+AllowedIPs = ${peer_allowed}
+PersistentKeepalive = 25
+EOF
+    else
+        cat > "$wg_conf" <<EOF
+[Interface]
+PrivateKey = ${local_priv}
+Address = ${local_addr}
+ListenPort = ${listen_port}
+
+[Peer]
+PublicKey = ${peer_pub}
+AllowedIPs = ${peer_allowed}
+EOF
+    fi
+
+    chmod 600 "$wg_conf"
+    echo -e "${GREEN}已生成配置文件 ${wg_conf} 并设置权限为 600。${PLAIN}"
+
+    if [[ "$wg_role" == "2" ]]; then
+        echo -e "${CYAN}中心服务端节点：正在开启并持久化 net.ipv4.ip_forward=1...${PLAIN}"
+        mkdir -p /etc/sysctl.d
+        echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-wireguard.conf
+        if sysctl -p /etc/sysctl.d/99-wireguard.conf; then
+            echo -e "${GREEN}IPv4 转发已持久化至 /etc/sysctl.d/99-wireguard.conf 并生效。${PLAIN}"
+        else
+            echo -e "${YELLOW}警告：sysctl -p /etc/sysctl.d/99-wireguard.conf 执行异常，请手动核查。${PLAIN}"
+        fi
+
+        local nat_confirm=""
+        read_menu_choice "是否同时为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)？纯内网隧道可跳过 [y/N]: " nat_confirm || nat_confirm="N"
+        case "$nat_confirm" in
+            y|Y)
+                if ! command -v nft >/dev/null 2>&1; then
+                    echo -e "${YELLOW}未检测到 nft 命令，请先执行 [3.2 安装并配置 nftables] 后再配置 NAT。${PLAIN}"
+                else
+                    local wg_subnet=""
+                    while true; do
+                        read_menu_choice "请输入需要做 NAT 伪装的 WG 内网网段（默认 10.0.0.0/24）: " wg_subnet || { wg_subnet="10.0.0.0/24"; break; }
+                        [[ -z "$wg_subnet" ]] && wg_subnet="10.0.0.0/24"
+                        if is_valid_ipv4_cidr "$wg_subnet"; then
+                            break
+                        fi
+                        echo -e "${RED}网段格式无效：请输入合法的 IPv4/掩码（例如 10.0.0.0/24）。${PLAIN}"
+                    done
+
+                    mkdir -p /etc/nftables.d
+                    cat > /etc/nftables.d/wg_nat.nft <<EOF
+# Managed by debian12menu.sh - WireGuard Server NAT
+table inet wg_nat
+delete table inet wg_nat
+
+table inet wg_nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname != "wg0" ip saddr ${wg_subnet} masquerade
+    }
+}
+EOF
+                    ensure_nftables_main_conf
+                    if nft -c -f /etc/nftables.conf && nft -f /etc/nftables.conf; then
+                        echo -e "${GREEN}已成功配置并持久化 WireGuard nftables NAT (/etc/nftables.d/wg_nat.nft)。${PLAIN}"
+                    else
+                        echo -e "${RED}WireGuard NAT 规则校验或加载失败，请检查 /etc/nftables.conf 与 /etc/nftables.d/wg_nat.nft。${PLAIN}"
+                    fi
+                fi
+                ;;
+        esac
+    fi
+}
+
+wg_manage_service() {
+    require_root || return 1
+
+    if [[ ! -f /etc/wireguard/wg0.conf ]]; then
+        echo -e "${RED}错误：未找到 /etc/wireguard/wg0.conf，请先完成配置。${PLAIN}"
+        return 1
+    fi
+
+    if ip link show wg0 >/dev/null 2>&1; then
+        echo -e "${CYAN}检测到 wg0 网卡当前已启动，请选择重载方式：${PLAIN}"
+        echo "  1. 无中断热重载 Peer (wg syncconf)"
+        echo "  2. 完全重启网卡 (wg-quick down/up)"
+        echo "  0. 跳过重载，仅确认开机自启与状态"
+        local reload_choice=""
+        read_menu_choice "请输入选项 [0-2]: " reload_choice || return 0
+
+        case "$reload_choice" in
+            1)
+                if wg syncconf wg0 <(wg-quick strip wg0); then
+                    echo -e "${GREEN}已无中断热重载 wg0 Peer 配置。${PLAIN}"
+                else
+                    echo -e "${RED}wg syncconf 热重载失败。${PLAIN}"
+                    return 1
+                fi
+                ;;
+            2)
+                if wg-quick down wg0 && wg-quick up wg0; then
+                    echo -e "${GREEN}已完全重启 wg0 网卡。${PLAIN}"
+                else
+                    echo -e "${RED}重启 wg0 网卡失败。${PLAIN}"
+                    return 1
+                fi
+                ;;
+            0)
+                echo -e "${CYAN}已跳过重载。${PLAIN}"
+                ;;
+            *)
+                echo -e "${RED}无效输入，操作已取消。${PLAIN}"
+                return 1
+                ;;
+        esac
+    else
+        echo -e "${CYAN}检测到 wg0 未启动，正在执行 wg-quick up wg0...${PLAIN}"
+        if wg-quick up wg0; then
+            echo -e "${GREEN}wg0 启动成功。${PLAIN}"
+        else
+            echo -e "${RED}wg0 启动失败，请检查 /etc/wireguard/wg0.conf 配置。${PLAIN}"
+            return 1
+        fi
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl enable wg-quick@wg0 >/dev/null 2>&1 \
+            && echo -e "${GREEN}已设置开机自启：wg-quick@wg0${PLAIN}" \
+            || echo -e "${YELLOW}警告：systemctl enable wg-quick@wg0 执行异常。${PLAIN}"
+    fi
+
+    echo ""
+    echo -e "${CYAN}当前 WireGuard 隧道状态 (wg show)：${PLAIN}"
+    echo "----------------------------------------"
+    wg show
+    echo "----------------------------------------"
+}
+
+# 4.7 WireGuard 隧道配置助手（三级子菜单）
+software_wireguard() {
+    while true; do
+        echo ""
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo -e "${CYAN}       4.7 WireGuard 隧道配置助手       ${PLAIN}"
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo "  1. 安装 WireGuard"
+        echo "  2. 生成一对新的公钥/私钥"
+        echo "  3. 交互式配置 / 更新 /etc/wireguard/wg0.conf"
+        echo "  4. 启动 / 重载 / 设开机自启"
+        echo "----------------------------------------"
+        echo "  0. 返回上一级"
+        echo -e "${CYAN}========================================${PLAIN}"
+        local wg_choice=""
+        read_menu_choice "请输入选项 [0-4]: " wg_choice || return 0
+
+        case "$wg_choice" in
+            1)
+                run_or_preview "4.7.1 安装 WireGuard" wg_install_pkg
+                pause_and_continue
+                ;;
+            2)
+                run_or_preview "4.7.2 生成 WireGuard 公钥/私钥" wg_generate_keypair
+                pause_and_continue
+                ;;
+            3)
+                run_or_preview "4.7.3 交互式配置 /etc/wireguard/wg0.conf" wg_configure_wg0
+                pause_and_continue
+                ;;
+            4)
+                run_or_preview "4.7.4 启动 / 重载 WireGuard 并设开机自启" wg_manage_service
+                pause_and_continue
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0-4 之间的数字。${PLAIN}"
+                ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# 二级菜单定义
+# ==============================================================================
+
+# 1. 检测类菜单
+menu_check() {
+    while true; do
+        echo ""
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo -e "${CYAN}           1. 检测类 菜单               ${PLAIN}"
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo "  1. [1.1] IP 质量体检"
+        echo "  2. [1.2] 融合怪测试"
+        echo "  3. [1.3] NQ 测试"
+        echo "  4. [1.4] TQ 测试"
+        echo "  5. [1.5] 北京地区测速"
+        echo "----------------------------------------"
+        echo "  0. 返回上一级"
+        echo -e "${CYAN}========================================${PLAIN}"
+        local choice=""
+        read_menu_choice "请输入选项 [0-5]: " choice || return 0
+
+        case "$choice" in
+            1|1.1)
+                check_ip_quality
+                ;;
+            2|1.2)
+                run_or_preview "1.2 融合怪测试" check_ecs
+                pause_and_continue
+                ;;
+            3|1.3)
+                run_or_preview "1.3 NQ 测试" check_nq
+                pause_and_continue
+                ;;
+            4|1.4)
+                run_or_preview "1.4 TQ 测试" check_tq
+                pause_and_continue
+                ;;
+            5|1.5)
+                run_or_preview "1.5 北京地区测速" check_beijing_speed
+                pause_and_continue
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0-5 之间的数字。${PLAIN}"
+                ;;
+        esac
+    done
+}
+
+# 2. 配置类菜单
+menu_config() {
+    while true; do
+        echo ""
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo -e "${CYAN}           2. 配置类 菜单               ${PLAIN}"
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo "  1. [2.1] 一键安装常用依赖"
+        echo "  2. [2.2] 一键修改 SSH 端口"
+        echo "  3. [2.3] 一键切换 SSH 密码/密钥登录"
+        echo "  4. [2.4] 一键设定定时重启"
+        echo "----------------------------------------"
+        echo "  0. 返回上一级"
+        echo -e "${CYAN}========================================${PLAIN}"
+        local choice=""
+        read_menu_choice "请输入选项 [0-4]: " choice || return 0
+
+        case "$choice" in
+            1|2.1)
+                run_or_preview "2.1 一键安装常用依赖" config_install_deps
+                pause_and_continue
+                ;;
+            2|2.2)
+                run_or_preview "2.2 一键修改 SSH 端口" config_change_ssh_port
+                pause_and_continue
+                ;;
+            3|2.3)
+                run_or_preview "2.3 一键切换 SSH 密码/密钥登录" config_toggle_ssh_auth
+                pause_and_continue
+                ;;
+            4|2.4)
+                run_or_preview "2.4 一键设定定时重启" config_scheduled_reboot
+                pause_and_continue
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0-4 之间的数字。${PLAIN}"
+                ;;
+        esac
+    done
+}
+
+# 3. 系统类菜单
+menu_system() {
+    while true; do
+        echo ""
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo -e "${CYAN}           3. 系统类 菜单               ${PLAIN}"
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo "  1. [3.1] Debian 漏洞修补与系统升级"
+        echo "  2. [3.2] 安装并配置 nftables 端口转发"
+        echo "----------------------------------------"
+        echo "  0. 返回上一级"
+        echo -e "${CYAN}========================================${PLAIN}"
+        local choice=""
+        read_menu_choice "请输入选项 [0-2]: " choice || return 0
+
+        case "$choice" in
+            1|3.1)
+                run_or_preview "3.1 Debian 漏洞修补与系统升级" system_patch_and_upgrade
+                pause_and_continue
+                ;;
+            2|3.2)
+                run_or_preview "3.2 安装并配置 nftables 端口转发" system_nftables_forward
+                pause_and_continue
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0-2 之间的数字。${PLAIN}"
+                ;;
+        esac
+    done
+}
+
+# 4. 常用软件类菜单
+menu_software() {
+    while true; do
+        echo ""
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo -e "${CYAN}         4. 常用软件类 菜单             ${PLAIN}"
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo "  1. [4.1] Realm 转发"
+        echo "  2. [4.2] Sing-box"
+        echo "  3. [4.3] 3x-ui 安装"
+        echo "  4. [4.4] 3x-ui 修改监听 IP"
+        echo "  5. [4.5] IP 净化 - 中枢"
+        echo "  6. [4.6] IP 净化 - 节点"
+        echo "  7. [4.7] WireGuard 隧道"
+        echo "----------------------------------------"
+        echo "  0. 返回上一级"
+        echo -e "${CYAN}========================================${PLAIN}"
+        local choice=""
+        read_menu_choice "请输入选项 [0-7]: " choice || return 0
+
+        case "$choice" in
+            1|4.1)
+                run_or_preview "4.1 Realm 转发" software_realm
+                pause_and_continue
+                ;;
+            2|4.2)
+                run_or_preview "4.2 Sing-box" software_singbox
+                pause_and_continue
+                ;;
+            3|4.3)
+                run_or_preview "4.3 3x-ui 安装 (v3.10.2)" software_3xui_install
+                pause_and_continue
+                ;;
+            4|4.4)
+                run_or_preview "4.4 3x-ui 修改监听 IP" software_3xui_listen_ip
+                pause_and_continue
+                ;;
+            5|4.5)
+                run_or_preview "4.5 IP 净化 - 中枢" software_ip_purify_hub
+                pause_and_continue
+                ;;
+            6|4.6)
+                run_or_preview "4.6 IP 净化 - 节点" software_ip_purify_node
+                pause_and_continue
+                ;;
+            7|4.7)
+                software_wireguard
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0-7 之间的数字。${PLAIN}"
+                ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# 主菜单
+# ==============================================================================
+main_menu() {
+    local mode_tag=""
+    [[ "$PREVIEW_MODE" -eq 1 ]] && mode_tag=" [预览模式]"
+
+    while true; do
+        echo ""
+        echo -e "${GREEN}========================================${PLAIN}"
+        echo -e "${GREEN}  Debian 12 VPS 运维管理菜单 (${SCRIPT_VERSION})${mode_tag}${PLAIN}"
+        echo -e "${GREEN}========================================${PLAIN}"
+        echo "  1. 检测类"
+        echo "  2. 配置类"
+        echo "  3. 系统类"
+        echo "  4. 常用软件类"
+        echo "----------------------------------------"
+        echo "  9. 更新本菜单脚本到最新版"
+        echo "  0. 退出脚本"
+        echo -e "${GREEN}========================================${PLAIN}"
+        local choice=""
+        read_menu_choice "请输入选项 [0-4, 9]: " choice || exit 0
+
+        case "$choice" in
+            1)
+                menu_check
+                ;;
+            2)
+                menu_config
+                ;;
+            3)
+                menu_system
+                ;;
+            4)
+                menu_software
+                ;;
+            9)
+                run_or_preview "9. 更新本菜单脚本到最新版" update_self
+                pause_and_continue
+                ;;
+            0)
+                echo -e "${YELLOW}已退出 Debian 12 运维管理菜单。${PLAIN}"
+                exit 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0-4 或 9。${PLAIN}"
+                ;;
+        esac
+    done
+}
+
+# ==============================================================================
+# 脚本入口
+# ==============================================================================
+main() {
+    init_runtime_mode "$@"
+    install_shortcut
+    main_menu
+}
+
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

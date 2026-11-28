@@ -1,0 +1,148 @@
+# Debian 12 VPS 运维管理脚本 (`debian12menu.sh`)
+
+面向 Debian 12 环境的综合 VPS 运维管理交互式脚本，采用模块化菜单结构与独立函数封装，便于逐步迭代与维护。
+
+---
+
+## 快速开始（Debian 12 VPS 一键运行）
+
+以 `root` 用户登录 VPS 后执行以下命令即可运行，首次运行会自动注册系统快捷指令 `/usr/local/bin/debian12`：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh)
+```
+
+若最小化系统尚未安装 `curl`，可使用 `wget` 替代：
+
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh)
+```
+
+后续在终端直接输入以下命令即可随时呼出管理菜单：
+
+```bash
+debian12
+```
+
+> 本地 Windows（Git Bash）或 macOS 环境下可直接执行 `bash debian12menu.sh`（自动进入纯菜单 UI 预览模式，不会修改本机系统）。
+
+---
+
+## 1. 项目文件结构
+
+| 文件 | 说明 |
+| :--- | :--- |
+| [debian12menu.sh](./debian12menu.sh) | 主脚本文件，包含多级交互菜单、快捷指令自动注册/自更新及全部 4 大类运维功能 |
+| [README.md](./README.md) | 项目架构说明、菜单结构清单与开发进度追踪文档 |
+| [.editorconfig](./.editorconfig) | 统一编辑器编码（UTF-8）与换行符（Unix LF）规范 |
+| [.gitattributes](./.gitattributes) | 强制 Git 仓库中的 `.sh` / `.md` 文件以 Unix LF 检出与提交 |
+| [.gitignore](./.gitignore) | 忽略本地审查记录与系统临时文件 |
+
+---
+
+## 2. 架构设计说明
+
+### 2.1 菜单交互与本地预览机制
+- **主菜单**：提供 4 个一级大类入口（检测类、配置类、系统类、常用软件类），支持输入 `9` 更新脚本、输入 `0` 退出脚本，并对无效输入给出明确提示。
+- **多级菜单**：每个大类对应独立的循环菜单函数（`menu_check`、`menu_config`、`menu_system`、`menu_software`），部分模块（如 `1.1 IP 质量体检`、`4.7 WireGuard 隧道`）提供三级子菜单，均支持输入 `0` 返回上一级。
+- **本地预览模式**：支持命令行参数 `--preview` / `-p`（以及 `--help` / `-h`、`--version` / `-v`），在非 Linux 环境（如 Windows Git Bash / macOS）下自动启用纯菜单 UI 预览模式，可流畅测试全部多级菜单跳转，点击具体功能仅打印模拟提示而不修改本机系统。
+- **函数隔离与核心辅助函数**：
+  - 输入与调度：`read_menu_choice`（自动剔除 `\r` 与空白并安全处理 EOF）、`pause_and_continue`、`init_runtime_mode`、`run_or_preview`、`show_help`
+  - 权限与远程执行：`require_root`、`run_remote_script`（`mktemp` + `curl -fsSL`/`wget` + 非空与 `bash -n` 校验 + 独立子 Shell 透传参数 + 自动清理）
+  - SSH 双保险：`backup_ssh_configs`、`restore_ssh_configs`、`reload_or_restart_ssh_service`、`ssh_trap_rollback`、`insert_sshd_global_lines`、`set_ssh_ports`、`set_ssh_auth_options`、`set_ssh_root_login`
+  - 防火墙与 WireGuard 辅助：`ensure_nftables_main_conf`、`wg_install_pkg`、`wg_generate_keypair`、`wg_configure_wg0`、`wg_manage_service`
+  - 网络校验：`is_valid_ipv4`、`is_valid_ipv4_cidr`
+
+### 2.2 快捷指令安装与自更新机制
+- **目标路径**：`/usr/local/bin/debian12`（统一 `install -m 755` 赋权）。
+- **自动注册**：脚本启动时自动检测 `/usr/local/bin/debian12` 是否存在且可执行；若通过本地真实文件运行（非 `/dev/fd/` 管道符）则直接安装自身，若通过 `bash <(curl ...)` 远程拉取运行则自动从 `REPO_RAW_URL` 下载写入并赋权 `0755`（含脚本头与 `bash -n` 语法校验）。
+- **脚本自更新**：主菜单提供 `9. 更新本菜单脚本到最新版` 选项，重新从 `REPO_RAW_URL` 下载校验后覆盖 `/usr/local/bin/debian12` 并通过 `exec` 重启自身。
+- **共存原则**：所有第三方安装脚本（Realm `pf`、Sing-box `singbox`、3x-ui `x-ui`、IP-Sentinel）均在独立子进程中调用，不劫持或覆盖原厂快捷指令。
+
+---
+
+## 3. 菜单结构与开发进度
+
+状态说明：`✅ 已完成` | `🚧 开发中` | `⏳ 待开发`
+
+### 基础框架
+| 模块 | 函数名 | 说明 | 状态 |
+| :--- | :--- | :--- | :--- |
+| 菜单骨架 | `main_menu` / `menu_*` | 主菜单与三级分类二级菜单循环、返回、错误提示 | ✅ 已完成 |
+| 快捷指令自动注册 | `install_shortcut` | 自动注册 `/usr/local/bin/debian12`（兼容本地拷贝与远程拉取） | ✅ 已完成 |
+| 脚本自更新 | `update_self` | 主菜单 `9` 选项，从 `REPO_RAW_URL` 校验更新并 `exec` 重启 | ✅ 已完成 |
+
+### 1. 检测类 (`menu_check`)
+| 编号 | 功能名称 | 函数名 | 状态 |
+| :--- | :--- | :--- | :--- |
+| 1.1 | IP 质量体检（三级子菜单：Check.Place / iplense） | `check_ip_quality` | ✅ 已完成 |
+| 1.2 | 融合怪测试（执行后自动清理临时 `ecs.sh`） | `check_ecs` | ✅ 已完成 |
+| 1.3 | NQ 测试（NodeQuality） | `check_nq` | ✅ 已完成 |
+| 1.4 | TQ 测试（TcpQuality） | `check_tq` | ✅ 已完成 |
+| 1.5 | 北京地区测速 | `check_beijing_speed` | ✅ 已完成 |
+
+### 2. 配置类 (`menu_config`)
+| 编号 | 功能名称 | 函数名 | 状态 |
+| :--- | :--- | :--- | :--- |
+| 2.1 | 一键安装常用依赖 | `config_install_deps` | ✅ 已完成 |
+| 2.2 | 一键修改 SSH 端口（两阶段双保险防锁死） | `config_change_ssh_port` | ✅ 已完成 |
+| 2.3 | 一键切换 SSH 密码/密钥登录（两阶段双保险防锁死） | `config_toggle_ssh_auth` | ✅ 已完成 |
+| 2.4 | 一键设定定时重启 | `config_scheduled_reboot` | ✅ 已完成 |
+
+### 3. 系统类 (`menu_system`)
+| 编号 | 功能名称 | 函数名 | 状态 |
+| :--- | :--- | :--- | :--- |
+| 3.1 | Debian 漏洞修补与系统升级 | `system_patch_and_upgrade` | ✅ 已完成 |
+| 3.2 | 安装并配置 nftables 端口转发（UDP 端口跳跃） | `system_nftables_forward` | ✅ 已完成 |
+
+### 4. 常用软件类 (`menu_software`)
+| 编号 | 功能名称 | 函数名 | 状态 |
+| :--- | :--- | :--- | :--- |
+| 4.1 | Realm 转发（保留原厂 `pf` 指令） | `software_realm` | ✅ 已完成 |
+| 4.2 | Sing-box（保留原厂 `singbox` 指令） | `software_singbox` | ✅ 已完成 |
+| 4.3 | 3x-ui 安装 v3.10.2（保留原厂 `x-ui` 指令） | `software_3xui_install` | ✅ 已完成 |
+| 4.4 | 3x-ui 修改监听 IP | `software_3xui_listen_ip` | ✅ 已完成 |
+| 4.5 | IP 净化 - 中枢 | `software_ip_purify_hub` | ✅ 已完成 |
+| 4.6 | IP 净化 - 节点 | `software_ip_purify_node` | ✅ 已完成 |
+| 4.7 | WireGuard 隧道配置助手（三级子菜单） | `software_wireguard` | ✅ 已完成 |
+
+---
+
+## 4. 迭代记录
+
+- **v1.2.1** (`2026-11-28`)
+  - 落地第二轮独立复核全部 9 项优化（`N01 ~ N09`）：
+    - `2.3` 仅密钥登录改为仅在当前 `PermitRootLogin=yes` 时收紧为 `prohibit-password`，原为 `no` 时严格保持不放松。
+    - 优化两阶段 `trap` 中断处理（引入 `_SSH_ABORT` 标志位），消除中断后外层函数二次回滚与重复提示。
+    - 抽出 `ensure_nftables_main_conf` 与 `is_valid_ipv4_cidr`，补齐 WireGuard 服务端 NAT 的 `/etc/nftables.conf` 创建、开机自启与网段 CIDR 校验，并修正 `wg0.conf` 备份失败时的误报提示。
+    - `update_self` 改用 `sort -V` 严格防降级；`run_remote_script` 补齐 `bash -n` 语法校验；清理 `require_cmd` 与 `restart_ssh_service` 两处死代码。
+- **v1.2.0** (`2026-11-28`)
+  - 全面落地代码核查 `M01 ~ M14` 全部修复项：
+    - SSH 模块新增 `PermitRootLogin` 接管、`INT/TERM/HUP` 信号中断自动回滚 `trap`、TCP 端口占用预检（`ss -lnt`）与优先 `systemctl reload`。
+    - 新增远程脚本统一执行器 `run_remote_script`（`mktemp` + `curl -fsSL`/`wget` 兜底 + 非空校验 + 自动清理），改造全部 10 处远程脚本并补齐 `require_root`（去除 `4.1 Realm` 对 `sudo` 的硬依赖）。
+    - 统一快捷指令安装与自更新权限为 `install -m 755`，`update_self` 新增版本比对、变更确认与 `.bak` 备份。
+    - 全部 20 处业务输入统一改用 `read_menu_choice`；`apt-get` 统一加入 `DEBIAN_FRONTEND=noninteractive`；`2.4` 定时重启自动启用 `cron` 服务并使用 `/usr/sbin/reboot`。
+    - `4.7 WireGuard` 覆盖配置前自动备份（权限 `600`）、强化 CIDR/公钥/Endpoint 校验，并为服务端新增可选 nftables NAT (`MASQUERADE`)。
+    - 新增 `--help`/`--version` 参数与 `source` 保护（兼容 `curl | bash`），并补全 `README.md` 文档。
+- **v1.1.1** (`2026-11-28`)
+  - 新增本地预览模式（支持 `--preview` / `-p` 参数，且在非 Linux 环境如 Windows Git Bash 下自动启用），各级菜单可流畅跳转，具体业务仅打印模拟提示不修改系统。
+  - 加固菜单输入读取函数 `read_menu_choice`，自动剔除 Windows `CRLF` 残留 `\r` 并安全处理 EOF，避免管道/非交互场景死循环。
+  - 新增 `.gitattributes` 与 `.editorconfig`，强制工作区与 Git 仓库保持 `.sh` 文件为 Unix `LF` 换行符。
+- **v1.1.0** (`2026-11-28`)
+  - 新增【1. 检测类】大类（`1.1` IP 质量体检三级子菜单含 Check.Place 与 iplense、`1.2` 融合怪测试并自动清理临时文件、`1.3` NQ 测试、`1.4` TQ 测试、`1.5` 北京地区测速）。
+  - 将原有三大类顺延重新编号为【2. 配置类】（`2.1~2.4`）、【3. 系统类】（`3.1~3.2`）、【4. 常用软件类】（`4.1~4.7`），原有业务逻辑保持不变。
+- **v1.0.0** (`2026-11-28`)
+  - 完成【常用软件类】全部 7 项功能（旧编号 `3.1~3.7`，现为 `4.1~4.7`）。
+  - 完善 `install_shortcut` 快捷指令自动注册函数，并在主菜单新增 `9. 更新本菜单脚本到最新版`（`update_self`）。
+- **v0.3.0-system** (`2026-11-28`)
+  - 完成【2. 系统类】全部 2 项功能（`2.1` Debian 漏洞修补与系统升级含重启确认、`2.2` nftables 端口转发与独立 `table inet hy2_nat` 持久化架构）。
+  - 新增 `is_valid_ipv4` 通用 IPv4 校验辅助函数。
+  - 常用软件类继续保持空白占位。
+- **v0.2.0-config** (`2026-11-28`)
+  - 完成【1. 配置类】全部 4 项功能（`1.1` 常用依赖安装与校验、`1.2` 两阶段双保险修改 SSH 端口、`1.3` 两阶段双保险切换 SSH 密码/密钥登录、`1.4` 每日定时重启管理）。
+  - 新增通用辅助函数：`require_root`、`restart_ssh_service`、`backup_ssh_configs`、`restore_ssh_configs`、`insert_sshd_global_lines`、`set_ssh_ports`、`set_ssh_auth_options`。
+  - 系统类与常用软件类继续保持空白占位。
+- **v0.1.0-skeleton** (`2026-11-28`)
+  - 搭建 `debian12menu.sh` 菜单骨架与全部 13 个子功能空白占位函数。
+  - 预留快捷指令安装占位函数 `install_shortcut()` 及 GitHub Raw 下载方案说明。
+  - 创建 `README.md` 同步记录架构、菜单结构与开发进度。
