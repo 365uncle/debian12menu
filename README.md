@@ -6,13 +6,13 @@
 
 ## 快速开始（Debian 12 VPS 一键运行）
 
-以 `root` 用户登录 VPS 后执行以下命令即可运行（已内置前置 `curl` 自检与失败拦截，极简无 `curl` 系统首次执行通常可直接成功；首次运行会自动注册系统快捷指令 `/usr/local/bin/debian12`）：
+以 `root` 用户登录 VPS 后执行以下命令即可运行，首次运行会自动注册系统快捷指令 `/usr/local/bin/debian12`：
 
 ```bash
-command -v curl >/dev/null 2>&1 || { apt-get update && apt-get install -y curl; }
-command -v curl >/dev/null 2>&1 || { echo "curl 安装失败，请检查 apt 源与网络"; exit 1; }
 bash <(curl -fsSL https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh)
 ```
+
+> 若极简系统提示 `curl: command not found`，先执行 `apt-get update && apt-get install -y curl` 后再运行上方命令即可。
 
 后续在终端直接输入以下命令即可随时呼出管理菜单：
 
