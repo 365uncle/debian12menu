@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.2.4"
+SCRIPT_VERSION="1.2.5"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -358,6 +358,173 @@ set_ssh_root_login() {
     fi
 
     insert_sshd_global_lines "PermitRootLogin ${val}"
+}
+
+# 根据 sshd -T 实际生效配置，全面追踪公钥认证来源（支持动态命令、CA 证书、自定义 AuthorizedKeysFile、su/sudo 与本地登录用户）
+detect_ssh_authorized_keys() {
+    local sshd_dump
+    sshd_dump="$(sshd -T 2>/dev/null || true)"
+    if [[ -z "$sshd_dump" ]]; then
+        echo -e "${YELLOW}警告：无法读取 sshd 生效配置（sshd -T 失败），将按默认 AuthorizedKeysFile 路径检查。${PLAIN}"
+    fi
+
+    # 0. 检查 AuthenticationMethods 是否显式排除了 publickey（仅提示不阻断）
+    local auth_methods
+    auth_methods="$(awk 'tolower($1)=="authenticationmethods" {$1=""; sub(/^[[:space:]]+/, ""); print; exit}' <<< "$sshd_dump")"
+    if [[ -n "$auth_methods" && "${auth_methods,,}" != "any" && "${auth_methods,,}" != *publickey* ]]; then
+        echo -e "${YELLOW}提示：检测到 sshd 配置了 AuthenticationMethods=${auth_methods}（未包含 publickey），关闭密码前请确认密钥登录可正常通过。${PLAIN}"
+    fi
+
+    # 1. 检查动态公钥命令与 SSH CA 证书认证
+    local ak_cmd ca_keys
+    ak_cmd="$(awk 'tolower($1)=="authorizedkeyscommand" {print $2; exit}' <<< "$sshd_dump")"
+    ca_keys="$(awk 'tolower($1)=="trustedusercakeys" {print $2; exit}' <<< "$sshd_dump")"
+
+    if [[ -n "$ak_cmd" && "${ak_cmd,,}" != "none" ]]; then
+        echo -e "${GREEN}已检测到 sshd 启用动态公钥认证 (AuthorizedKeysCommand=${ak_cmd})。${PLAIN}"
+        return 0
+    fi
+    if [[ -n "$ca_keys" && "${ca_keys,,}" != "none" ]]; then
+        echo -e "${GREEN}已检测到 sshd 启用 SSH CA 证书认证 (TrustedUserCAKeys=${ca_keys})。${PLAIN}"
+        return 0
+    fi
+
+    # 2. 提取 sshd 实际生效的 AuthorizedKeysFile 模板列表（兼容单行空格分隔与多行输出，特判 none）
+    local -a ak_templates=()
+    local ak_explicit_none=0
+    local tpl
+    while IFS= read -r tpl; do
+        [[ -n "$tpl" ]] || continue
+        if [[ "${tpl,,}" == "none" ]]; then
+            ak_explicit_none=1
+            continue
+        fi
+        ak_templates+=("$tpl")
+    done < <(awk 'tolower($1)=="authorizedkeysfile" {for (i=2; i<=NF; i++) print $i}' <<< "$sshd_dump")
+
+    if [[ ${#ak_templates[@]} -eq 0 && $ak_explicit_none -eq 0 ]]; then
+        ak_templates=(".ssh/authorized_keys" ".ssh/authorized_keys2")
+    fi
+
+    # 3. 收集可能用于 SSH 登录的用户（区分核心用户：root / SUDO_USER / logname / who am i）
+    local -a candidate_users=("root")
+    local -A critical_users=(["root"]=1)
+
+    if [[ -n "${SUDO_USER:-}" ]]; then
+        candidate_users+=("$SUDO_USER")
+        critical_users["$SUDO_USER"]=1
+    fi
+
+    local login_user=""
+    login_user="$(logname 2>/dev/null || true)"
+    if [[ -n "$login_user" ]]; then
+        candidate_users+=("$login_user")
+        critical_users["$login_user"]=1
+    fi
+
+    local who_user=""
+    who_user="$(who am i 2>/dev/null | awk '{print $1}' || true)"
+    if [[ -n "$who_user" ]]; then
+        candidate_users+=("$who_user")
+        critical_users["$who_user"]=1
+    fi
+
+    if [[ -r /etc/passwd ]]; then
+        local pw_user
+        while IFS= read -r pw_user; do
+            [[ -n "$pw_user" ]] && candidate_users+=("$pw_user")
+        done < <(awk -F: '$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false|sync)$/ {print $1}' /etc/passwd)
+    fi
+
+    # 4. 去重并按 OpenSSH 占位符规则（%h / %u / %%）展开所有候选公钥文件路径
+    local -A seen_users=()
+    local -A seen_paths=()
+    local -a checked_paths=()
+    local -a found_paths=()
+    local -a found_users=()
+    local critical_hit=0
+    local u home_dir expanded_path
+
+    if [[ ${#ak_templates[@]} -gt 0 ]]; then
+        for u in "${candidate_users[@]}"; do
+            [[ -n "$u" ]] || continue
+            [[ -n "${seen_users[$u]:-}" ]] && continue
+            seen_users["$u"]=1
+
+            home_dir=""
+            if command -v getent >/dev/null 2>&1; then
+                home_dir="$(getent passwd "$u" 2>/dev/null | cut -d: -f6)"
+            fi
+            if [[ -z "$home_dir" && -r /etc/passwd ]]; then
+                home_dir="$(awk -F: -v user="$u" '$1 == user {print $6; exit}' /etc/passwd)"
+            fi
+            [[ -n "$home_dir" ]] || continue
+
+            for tpl in "${ak_templates[@]}"; do
+                expanded_path="$tpl"
+                # 先将 %% 替换为临时标记，避免与 %h/%u 展开冲突
+                expanded_path="${expanded_path//%%/$'\001'}"
+                expanded_path="${expanded_path//%h/$home_dir}"
+                expanded_path="${expanded_path//%u/$u}"
+                expanded_path="${expanded_path//$'\001'/%}"
+
+                # 相对路径按 OpenSSH 规则相对于用户家目录解析
+                if [[ "$expanded_path" != /* ]]; then
+                    expanded_path="${home_dir%/}/${expanded_path}"
+                fi
+
+                [[ -n "${seen_paths[$expanded_path]:-}" ]] && continue
+                seen_paths["$expanded_path"]=1
+                checked_paths+=("$expanded_path")
+
+                if [[ -f "$expanded_path" && -s "$expanded_path" ]] && grep -qE '^[[:space:]]*[^#[:space:]]' "$expanded_path"; then
+                    found_paths+=("$expanded_path")
+                    found_users+=("$u")
+                    [[ -n "${critical_users[$u]:-}" ]] && critical_hit=1
+                    echo -e "${GREEN}已检测到有效公钥文件：${expanded_path} (用户: ${u})${PLAIN}"
+                fi
+            done
+        done
+    fi
+
+    if [[ ${#found_paths[@]} -gt 0 ]]; then
+        if [[ $critical_hit -eq 0 ]]; then
+            echo -e "${YELLOW}注意：以上命中的公钥均不属于 root 或当前登录用户（命中用户：${found_users[*]}）。${PLAIN}"
+            echo -e "${YELLOW}关闭密码登录后，您将无法直接使用 root 密码登录，需使用上述用户密钥登录。${PLAIN}"
+            local non_crit_confirm=""
+            read_menu_choice "确认仍要继续关闭密码登录？输入 YES 继续，直接回车取消: " non_crit_confirm || non_crit_confirm=""
+            if [[ "$non_crit_confirm" != "YES" ]]; then
+                echo -e "${RED}已取消关闭密码登录。${PLAIN}"
+                return 1
+            fi
+        fi
+        return 0
+    fi
+
+    if [[ ${#ak_templates[@]} -eq 0 && $ak_explicit_none -eq 1 ]]; then
+        echo -e "${RED}警告：当前 sshd 配置了 AuthorizedKeysFile=none（已显式禁用文件公钥认证）。${PLAIN}"
+    else
+        echo -e "${RED}警告：已根据 sshd 配置 (AuthorizedKeysFile=${ak_templates[*]}) 检查以下路径，未发现有效的非空公钥：${PLAIN}"
+        if [[ ${#checked_paths[@]} -eq 0 ]]; then
+            echo -e "  ${YELLOW}（无可用家目录信息，未能展开任何待检查路径）${PLAIN}"
+        else
+            local cp_item
+            for cp_item in "${checked_paths[@]}"; do
+                echo -e "  ${YELLOW}- ${cp_item}${PLAIN}"
+            done
+        fi
+    fi
+
+    echo -e "${YELLOW}若您确认当前已通过其他方式（如特殊 PAM/硬件/外部认证）具备可用密钥登录，可强制进入【第一阶段双开测试】（失败可随时回退）。${PLAIN}"
+    local force_confirm=""
+    read_menu_choice "输入 YES 强制继续，直接回车取消: " force_confirm || force_confirm=""
+    if [[ "$force_confirm" == "YES" ]]; then
+        echo -e "${YELLOW}已由用户确认强制继续，进入第一阶段双开测试（请务必新开终端验证密钥登录）。${PLAIN}"
+        return 0
+    fi
+
+    echo -e "${RED}为防止 SSH 锁死，已取消关闭密码登录。请先配置好公钥后再试。${PLAIN}"
+    return 1
 }
 
 # ==============================================================================
@@ -861,31 +1028,9 @@ config_toggle_ssh_auth() {
             ;;
     esac
 
-    # 若选择关闭密码登录，先检测 authorized_keys 是否存在且非空
+    # 若选择关闭密码登录，根据 sshd 实际生效配置追踪并校验可用公钥
     if [[ "$auth_choice" == "1" ]]; then
-        local has_valid_key=0
-        local check_files=("/root/.ssh/authorized_keys")
-        if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-            local sudo_home
-            sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)"
-            if [[ -n "$sudo_home" ]]; then
-                check_files+=("${sudo_home}/.ssh/authorized_keys")
-            fi
-        fi
-
-        local kf
-        for kf in "${check_files[@]}"; do
-            if [[ -s "$kf" ]] && grep -qE '^[[:space:]]*[^#[:space:]]' "$kf"; then
-                has_valid_key=1
-                echo -e "${GREEN}已检测到有效公钥文件：${kf}${PLAIN}"
-            fi
-        done
-
-        if [[ $has_valid_key -eq 0 ]]; then
-            echo -e "${RED}警告拦截：未在 ${check_files[*]} 中检测到有效的非空公钥！${PLAIN}"
-            echo -e "${RED}为防止 SSH 锁死，已拒绝关闭密码登录。请先配置好公钥后再试。${PLAIN}"
-            return 1
-        fi
+        detect_ssh_authorized_keys || return 1
     fi
 
     # 若开启密码登录（选项 2 或 3），检查当前 PermitRootLogin 是否会拦截 root 密码登录

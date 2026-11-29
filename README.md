@@ -45,7 +45,7 @@ debian12
 - **函数隔离与核心辅助函数**：
   - 输入与调度：`read_menu_choice`（自动剔除 `\r` 与空白并安全处理 EOF）、`pause_and_continue`、`init_runtime_mode`、`run_or_preview`、`show_help`
   - 权限与远程执行：`require_root`、`run_remote_script`（`mktemp` + `curl -fsSL`/`wget` + 非空与 `bash -n` 校验 + 独立子 Shell 透传参数 + 自动清理）
-  - SSH 双保险：`backup_ssh_configs`、`restore_ssh_configs`、`reload_or_restart_ssh_service`、`ssh_trap_rollback`、`insert_sshd_global_lines`、`set_ssh_ports`、`set_ssh_auth_options`、`set_ssh_root_login`
+  - SSH 双保险：`backup_ssh_configs`、`restore_ssh_configs`、`reload_or_restart_ssh_service`、`ssh_trap_rollback`、`insert_sshd_global_lines`、`set_ssh_ports`、`set_ssh_auth_options`、`set_ssh_root_login`、`detect_ssh_authorized_keys`
   - 防火墙与 WireGuard 辅助：`ensure_nftables_main_conf`、`wg_install_pkg`、`wg_generate_keypair`、`wg_configure_wg0`、`wg_manage_service`
   - 网络校验：`is_valid_ipv4`、`is_valid_ipv4_cidr`
 
@@ -107,6 +107,8 @@ debian12
 
 ## 4. 迭代记录
 
+- **v1.2.5** (`2026-11-29`)
+  - 重构 `2.3` 公钥预检逻辑（新增 `detect_ssh_authorized_keys`）：从硬编码 `/root/.ssh/authorized_keys` 升级为读取 `sshd -T` 实际生效配置，完整支持 `AuthorizedKeysCommand`、`TrustedUserCAKeys`、自定义 `AuthorizedKeysFile`（自动展开 `%h`/`%u`/`%%` 与相对路径），并追踪 `root`、`$SUDO_USER`、`su`/`logname` 及本地可登录用户；未命中时列出全部已查路径并提供输入 `YES` 强制进入双开测试的兜底机制，彻底避免已用密钥登录却被误拦。
 - **v1.2.4** (`2026-11-29`)
   - 在【2. 配置类】新增 `2.5 一键修改系统时区（北京时间）`（`config_set_timezone`）：以 `/etc/localtime` 为真实时区判定首选，优先使用 `timedatectl set-timezone Asia/Shanghai`（无 systemd 容器分步兜底并统一复验 `/etc/localtime`），缺时区文件时自动 `--reinstall` 补装 `tzdata` 并断言存在，修改后联动重启运行中的 `cron` 服务且使用 `LC_ALL=C` 稳定展示状态。
 - **v1.2.3** (`2026-11-29`)
