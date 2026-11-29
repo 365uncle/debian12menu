@@ -6,16 +6,12 @@
 
 ## 快速开始（Debian 12 VPS 一键运行）
 
-以 `root` 用户登录 VPS 后执行以下命令即可运行，首次运行会自动注册系统快捷指令 `/usr/local/bin/debian12`：
+以 `root` 用户登录 VPS 后执行以下命令即可运行（已内置前置 `curl` 自检与失败拦截，极简无 `curl` 系统首次执行通常可直接成功；首次运行会自动注册系统快捷指令 `/usr/local/bin/debian12`）：
 
 ```bash
+command -v curl >/dev/null 2>&1 || { apt-get update && apt-get install -y curl; }
+command -v curl >/dev/null 2>&1 || { echo "curl 安装失败，请检查 apt 源与网络"; exit 1; }
 bash <(curl -fsSL https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh)
-```
-
-若最小化系统尚未安装 `curl`，可使用 `wget` 替代：
-
-```bash
-bash <(wget -qO- https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh)
 ```
 
 后续在终端直接输入以下命令即可随时呼出管理菜单：
@@ -110,6 +106,15 @@ debian12
 
 ## 4. 迭代记录
 
+- **v1.2.3** (`2026-11-29`)
+  - 落地第三轮复核全部修复项（`R01 ~ R05`）：
+    - 新增 `is_pkg_installed`（`dpkg-query -W -f='${Status}'` 严格校验 `install ok installed`），替代 `dpkg -s` 避免已卸载保留配置态误判，并对 `curl`/`wget`/`bash` 增加 `command -v` 二进制双保险校验；将 `ca-certificates` 保留回常用依赖列表（共 12 项），保障极简镜像下 HTTPS 证书可用。
+    - `install_shortcut` 缺失 `curl` 自动补装前输出友好进度提示，失败时给出明确警告而非黑屏静默等待。
+    - 加固 `README.md` 首次一键运行命令（补齐 `curl -fsSL` 与 `curl` 安装失败拦截，收敛绝对化表述）。
+- **v1.2.2** (`2026-11-29`)
+  - 精准调整 `2.1 一键安装常用依赖`：检测包列表固定为 11 项（`curl`、`wget`、`bash`、`sudo`、`iperf3`、`tcpdump`、`traceroute`、`mtr-tiny`、`nano`、`tar`、`cron`），通过 `dpkg -s` 逐项过滤已安装包，全部已安装时直接跳过且不执行 `apt-get update`，仅对缺失包增量安装。
+  - `install_shortcut` 增加启动静默 `curl` 补装检测（已安装则跳过）。
+  - 更新 `README.md` 首次一键运行命令，内置前置 `curl` 自检逻辑。
 - **v1.2.1** (`2026-11-28`)
   - 落地第二轮独立复核全部 9 项优化（`N01 ~ N09`）：
     - `2.3` 仅密钥登录改为仅在当前 `PermitRootLogin=yes` 时收紧为 `prohibit-password`，原为 `no` 时严格保持不放松。

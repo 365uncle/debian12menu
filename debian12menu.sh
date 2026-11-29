@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.2.1"
+SCRIPT_VERSION="1.2.3"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -178,6 +178,11 @@ is_valid_ipv4_cidr() {
     local cidr="$1"
     [[ "$cidr" =~ ^([^/]+)/([0-9]|[12][0-9]|3[0-2])$ ]] || return 1
     is_valid_ipv4 "${BASH_REMATCH[1]}"
+}
+
+# 严格判定软件包是否处于已安装状态（排除 deinstall ok config-files 等残留记录）
+is_pkg_installed() {
+    [[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" == "install ok installed" ]]
 }
 
 # 确保 /etc/nftables.conf 存在、包含 shebang 与 /etc/nftables.d/*.nft 引入，并启用 nftables 开机自启
@@ -417,6 +422,14 @@ install_shortcut() {
         return 0
     fi
 
+    # 启动静默检测：若缺少 curl（用于远程拉取注册快捷指令），提示并自动补装 curl；已安装则跳过
+    if ! command -v curl >/dev/null 2>&1; then
+        echo -e "${YELLOW}检测到缺少 curl，正在自动补装以便注册快捷指令，请稍候...${PLAIN}"
+        if ! (apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl >/dev/null 2>&1); then
+            echo -e "${YELLOW}警告：自动补装 curl 失败，将尝试使用其他可用方式继续。${PLAIN}"
+        fi
+    fi
+
     local tmp_script
     tmp_script="$(mktemp)" || return 0
     if download_script_to_temp "$tmp_script"; then
@@ -583,33 +596,70 @@ check_beijing_speed() {
 config_install_deps() {
     require_root || return 1
 
-    echo -e "${CYAN}[2.1] 正在更新软件源并安装常用依赖...${PLAIN}"
+    local pkgs=(curl wget bash sudo ca-certificates iperf3 tcpdump traceroute mtr-tiny nano tar cron)
+    local missing_pkgs=()
+    local pkg
+
+    echo -e "${CYAN}[2.1] 正在检查常用依赖安装状态...${PLAIN}"
+    for pkg in "${pkgs[@]}"; do
+        local pkg_ok=0
+        if is_pkg_installed "$pkg"; then
+            pkg_ok=1
+            # 对核心命令追加二进制级双保险校验
+            case "$pkg" in
+                curl|wget|bash)
+                    command -v "$pkg" >/dev/null 2>&1 || pkg_ok=0
+                    ;;
+            esac
+        fi
+
+        if [[ $pkg_ok -eq 1 ]]; then
+            echo -e "  ${GREEN}[跳过]${PLAIN} ${pkg} 已安装，跳过"
+        else
+            echo -e "  ${YELLOW}[缺失]${PLAIN} ${pkg} 未安装，加入待安装列表"
+            missing_pkgs+=("$pkg")
+        fi
+    done
+
+    if [[ ${#missing_pkgs[@]} -eq 0 ]]; then
+        echo ""
+        echo -e "${GREEN}所有常用依赖均已安装，跳过安装。${PLAIN}"
+        return 0
+    fi
+
+    echo ""
+    echo -e "${CYAN}待安装缺失依赖 (${#missing_pkgs[@]} 项)：${missing_pkgs[*]}${PLAIN}"
+    echo -e "${CYAN}正在更新软件源并安装缺失依赖...${PLAIN}"
     if ! apt-get update; then
         echo -e "${RED}apt-get update 执行失败，请检查网络或软件源配置。${PLAIN}"
         return 1
     fi
 
-    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y curl bash wget tcpdump sudo ca-certificates; then
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing_pkgs[@]}"; then
         echo -e "${RED}依赖安装过程中出现错误。${PLAIN}"
         return 1
     fi
 
     echo ""
-    echo -e "${CYAN}正在校验已安装依赖：${PLAIN}"
-    local cmd
-    for cmd in curl bash wget tcpdump sudo; do
-        if command -v "$cmd" >/dev/null 2>&1; then
-            echo -e "  ${GREEN}[OK]${PLAIN} ${cmd} -> $(command -v "$cmd")"
+    echo -e "${CYAN}正在复检本次安装的依赖：${PLAIN}"
+    for pkg in "${missing_pkgs[@]}"; do
+        if is_pkg_installed "$pkg"; then
+            case "$pkg" in
+                curl|wget|bash)
+                    if command -v "$pkg" >/dev/null 2>&1; then
+                        echo -e "  ${GREEN}[OK]${PLAIN} ${pkg} 已安装 -> $(command -v "$pkg")"
+                    else
+                        echo -e "  ${RED}[异常]${PLAIN} ${pkg} 包记录存在但未找到可执行文件"
+                    fi
+                    ;;
+                *)
+                    echo -e "  ${GREEN}[OK]${PLAIN} ${pkg} 已安装"
+                    ;;
+            esac
         else
-            echo -e "  ${RED}[缺失]${PLAIN} ${cmd}"
+            echo -e "  ${RED}[失败]${PLAIN} ${pkg} 未检测到有效安装状态"
         fi
     done
-
-    if dpkg -s ca-certificates >/dev/null 2>&1; then
-        echo -e "  ${GREEN}[OK]${PLAIN} ca-certificates (已安装)"
-    else
-        echo -e "  ${RED}[缺失]${PLAIN} ca-certificates"
-    fi
 }
 
 # 2.2 一键修改 SSH 端口（两阶段双保险防锁死）
