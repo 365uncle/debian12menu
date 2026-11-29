@@ -41,7 +41,7 @@ debian12
 
 ### 2.1 菜单交互与本地预览机制
 - **主菜单**：提供 4 个一级大类入口（检测类、配置类、系统类、常用软件类），支持输入 `9` 更新脚本、输入 `0` 退出脚本，并对无效输入给出明确提示。
-- **多级菜单**：每个大类对应独立的循环菜单函数（`menu_check`、`menu_config`、`menu_system`、`menu_software`），部分模块（如 `1.1 IP 质量体检`、`4.7 WireGuard 隧道`）提供三级子菜单，均支持输入 `0` 返回上一级。
+- **多级菜单**：每个大类对应独立的循环菜单函数（`menu_check`、`menu_config`、`menu_system`、`menu_software`），部分模块（如 `1.1 IP质量、解锁`、`4.7 WireGuard 隧道`）提供三级子菜单，均支持输入 `0` 返回上一级。
 - **本地预览模式**：支持命令行参数 `--preview` / `-p`（以及 `--help` / `-h`、`--version` / `-v`），在非 Linux 环境（如 Windows Git Bash / macOS）下自动启用纯菜单 UI 预览模式，可流畅测试全部多级菜单跳转，点击具体功能仅打印模拟提示而不修改本机系统。
 - **函数隔离与核心辅助函数**：
   - 输入与调度：`read_menu_choice`（自动剔除 `\r` 与空白并安全处理 EOF）、`pause_and_continue`、`init_runtime_mode`、`run_or_preview`、`show_help`
@@ -72,11 +72,11 @@ debian12
 ### 1. 检测类 (`menu_check`)
 | 编号 | 功能名称 | 函数名 | 状态 |
 | :--- | :--- | :--- | :--- |
-| 1.1 | IP 质量体检（三级子菜单：Check.Place / iplense） | `check_ip_quality` | ✅ 已完成 |
+| 1.1 | IP质量、解锁（三级子菜单：IP质量体检脚本(IPv4、IPv6) / iplense 检测 (IPv4)） | `check_ip_quality` | ✅ 已完成 |
 | 1.2 | 融合怪测试（执行后自动清理临时 `ecs.sh`） | `check_ecs` | ✅ 已完成 |
 | 1.3 | NQ 测试（NodeQuality） | `check_nq` | ✅ 已完成 |
 | 1.4 | TQ 测试（TcpQuality） | `check_tq` | ✅ 已完成 |
-| 1.5 | 北京地区测速 | `check_beijing_speed` | ✅ 已完成 |
+| 1.5 | 指定区域测速（默认北京） | `check_beijing_speed` | ✅ 已完成 |
 
 ### 2. 配置类 (`menu_config`)
 | 编号 | 功能名称 | 函数名 | 状态 |
@@ -85,7 +85,7 @@ debian12
 | 2.2 | 一键修改 SSH 端口（两阶段双保险防锁死） | `config_change_ssh_port` | ✅ 已完成 |
 | 2.3 | 一键切换 SSH 密码/密钥登录（两阶段双保险防锁死） | `config_toggle_ssh_auth` | ✅ 已完成 |
 | 2.4 | 一键设定定时重启（每日 / 每周 / 每月，默认北京时间） | `config_scheduled_reboot` | ✅ 已完成 |
-| 2.5 | 一键修改系统时区（北京时间） | `config_set_timezone` | ✅ 已完成 |
+| 2.5 | 一键修改系统时区（Asia/Shanghai CST, +8） | `config_set_timezone` | ✅ 已完成 |
 
 ### 3. 系统类 (`menu_system`)
 | 编号 | 功能名称 | 函数名 | 状态 |
@@ -108,6 +108,8 @@ debian12
 
 ## 4. 迭代记录
 
+- **v1.2.9** (`2026-11-29`)
+  - 统一精简与优化菜单标题及交互提示语（同步更新 `debian12menu.sh`、`LOGIC_TREE.md` 与 `README.md`）：更新确认精简为 `确认覆盖更新并重启菜单？[y/N]:`；检测类调整为 `IP质量、解锁`（含 `IP质量体检脚本(IPv4、IPv6)` 与 `iplense 检测 (IPv4)`）及 `指定区域测速（默认北京）`；时区项调整为 `一键修改系统时区（Asia/Shanghai CST, +8）`；SSH 端口与认证方式两阶段确认提示分别精简为 `新端口测试登录是否成功？[y/N]:` 与 `新登录方式测试是否成功？[y/N]:`。
 - **v1.2.8** (`2026-11-29`)
   - 精简全部子菜单显示文本与输入匹配规则：移除菜单项中的 `[1.1]`~`[4.7]` 层级方括号前缀，统一改用纯数字序号展示；删除 `case` 中带小数点编号（如 `1.1`、`4.1`）的重复匹配分支，仅保留单数字序号输入。
   - 新增并同步 [LOGIC_TREE.md](./LOGIC_TREE.md)《脚本菜单层级与交互逻辑关系文档》。
@@ -118,7 +120,7 @@ debian12
 - **v1.2.5** (`2026-11-29`)
   - 重构 `2.3` 公钥预检逻辑（新增 `detect_ssh_authorized_keys`）：从硬编码 `/root/.ssh/authorized_keys` 升级为读取 `sshd -T` 实际生效配置，完整支持 `AuthorizedKeysCommand`、`TrustedUserCAKeys`、自定义 `AuthorizedKeysFile`（自动展开 `%h`/`%u`/`%%` 与相对路径），并追踪 `root`、`$SUDO_USER`、`su`/`logname` 及本地可登录用户；未命中时列出全部已查路径并提供输入 `YES` 强制进入双开测试的兜底机制，彻底避免已用密钥登录却被误拦。
 - **v1.2.4** (`2026-11-29`)
-  - 在【2. 配置类】新增 `2.5 一键修改系统时区（北京时间）`（`config_set_timezone`）：以 `/etc/localtime` 为真实时区判定首选，优先使用 `timedatectl set-timezone Asia/Shanghai`（无 systemd 容器分步兜底并统一复验 `/etc/localtime`），缺时区文件时自动 `--reinstall` 补装 `tzdata` 并断言存在，修改后联动重启运行中的 `cron` 服务且使用 `LC_ALL=C` 稳定展示状态。
+  - 在【2. 配置类】新增 `2.5 一键修改系统时区（Asia/Shanghai CST, +8）`（`config_set_timezone`）：以 `/etc/localtime` 为真实时区判定首选，优先使用 `timedatectl set-timezone Asia/Shanghai`（无 systemd 容器分步兜底并统一复验 `/etc/localtime`），缺时区文件时自动 `--reinstall` 补装 `tzdata` 并断言存在，修改后联动重启运行中的 `cron` 服务且使用 `LC_ALL=C` 稳定展示状态。
 - **v1.2.3** (`2026-11-29`)
   - 落地第三轮复核全部修复项（`R01 ~ R05`）：
     - 新增 `is_pkg_installed`（`dpkg-query -W -f='${Status}'` 严格校验 `install ok installed`），替代 `dpkg -s` 避免已卸载保留配置态误判，并对 `curl`/`wget`/`bash` 增加 `command -v` 二进制双保险校验；将 `ca-certificates` 保留回常用依赖列表（共 12 项），保障极简镜像下 HTTPS 证书可用。
@@ -147,7 +149,7 @@ debian12
   - 加固菜单输入读取函数 `read_menu_choice`，自动剔除 Windows `CRLF` 残留 `\r` 并安全处理 EOF，避免管道/非交互场景死循环。
   - 新增 `.gitattributes` 与 `.editorconfig`，强制工作区与 Git 仓库保持 `.sh` 文件为 Unix `LF` 换行符。
 - **v1.1.0** (`2026-11-28`)
-  - 新增【1. 检测类】大类（`1.1` IP 质量体检三级子菜单含 Check.Place 与 iplense、`1.2` 融合怪测试并自动清理临时文件、`1.3` NQ 测试、`1.4` TQ 测试、`1.5` 北京地区测速）。
+  - 新增【1. 检测类】大类（`1.1` IP质量、解锁三级子菜单含 Check.Place 与 iplense、`1.2` 融合怪测试并自动清理临时文件、`1.3` NQ 测试、`1.4` TQ 测试、`1.5` 指定区域测速（默认北京））。
   - 将原有三大类顺延重新编号为【2. 配置类】（`2.1~2.4`）、【3. 系统类】（`3.1~3.2`）、【4. 常用软件类】（`4.1~4.7`），原有业务逻辑保持不变。
 - **v1.0.0** (`2026-11-28`)
   - 完成【常用软件类】全部 7 项功能（旧编号 `3.1~3.7`，现为 `4.1~4.7`）。

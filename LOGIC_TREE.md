@@ -1,6 +1,6 @@
 # 《脚本菜单层级与交互逻辑关系文档》
 
-> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.2.8"`，共 2,249 行）
+> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.2.9"`，共 2,249 行）
 > **快捷指令目标路径**：`SHORTCUT_PATH="/usr/local/bin/debian12"`
 > **远程仓库地址**：`REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"`
 > **文档原则**：100% 忠于源码原文，所有菜单项名称、编号、交互提示词、分支逻辑与核心执行命令均直接提取自当前脚本代码。
@@ -15,7 +15,7 @@
 
 ### 1. 运行模式与命令行参数解析（`init_runtime_mode "$@"`，L63-L93）
 - `--help` / `-h`：调用 `show_help` 打印帮助信息后 `exit 0`。
-- `--version` / `-v`：打印 `debian12menu.sh v1.2.8` 后 `exit 0`。
+- `--version` / `-v`：打印 `debian12menu.sh v1.2.9` 后 `exit 0`。
 - `--preview` / `-p`：强制设置 `PREVIEW_MODE=1`，打印：`【本地预览模式】已通过 --preview 参数启用纯菜单 UI 预览模式（仅模拟提示，不修改系统）。`
 - 其他未知参数：打印 `提示：已忽略未知参数 '<参数>'（使用 --help 查看支持的参数）。` 并继续。
 - **非 Linux 自动降级**：若未传 `--preview` 且 `uname -s` 结果不为 `Linux`，自动设 `PREVIEW_MODE=1`，打印：`【本地预览模式】检测到非 Linux 环境 (<os_name>)，已自动进入纯菜单 UI 预览模式。` 及 `所有各级菜单可正常交互跳转，点击具体功能仅打印模拟提示，不会修改本机系统。`
@@ -41,31 +41,31 @@
 ```text
 脚本入口 main() -> init_runtime_mode() -> install_shortcut() -> main_menu()
 │
-├── 主菜单：Debian 12 VPS 运维管理菜单 (1.2.8)[ [预览模式]]
+├── 主菜单：Debian 12 VPS 运维管理菜单 (1.2.9)[ [预览模式]]
 │   提示词：请输入选项 [0-4, 9]: 
 │   无效输入：无效输入，请输入 0-4 或 9。  |  EOF：exit 0
 │   │
 │   ├── [输入 1] ──▶ 一级子菜单：1. 检测类 菜单 (menu_check)
 │   │               提示词：请输入选项 [0-5]: 
 │   │               无效输入：无效输入，请输入 0-5 之间的数字。  |  [输入 0 / EOF]：返回主菜单
-│   │               ├── [输入 1] ──▶ 二级子菜单：1.1 IP 质量体检 菜单 (check_ip_quality)
+│   │               ├── [输入 1] ──▶ 二级子菜单：1.1 IP质量、解锁 菜单 (check_ip_quality)
 │   │               │                提示词：请输入选项 [0-2]: 
 │   │               │                无效输入：无效输入，请输入 0-2 之间的数字。  |  [输入 0 / EOF]：返回检测类菜单
-│   │               │                ├── [输入 1] ──▶ 1. 网络质量 / IP 体检脚本 (Check.Place)  [执行后按回车返回本层]
-│   │               │                └── [输入 2] ──▶ 2. iplense 检测 (中文 / IPv4)           [执行后按回车返回本层]
-│   │               ├── [输入 2] ──▶ 2. 融合怪测试              [执行后按回车返回检测类菜单]
-│   │               ├── [输入 3] ──▶ 3. NQ 测试                 [执行后按回车返回检测类菜单]
-│   │               ├── [输入 4] ──▶ 4. TQ 测试                 [执行后按回车返回检测类菜单]
-│   │               └── [输入 5] ──▶ 5. 北京地区测速            [执行后按回车返回检测类菜单]
+│   │               │                ├── [输入 1] ──▶ 1. IP质量体检脚本(IPv4、IPv6)  [执行后按回车返回本层]
+│   │               │                └── [输入 2] ──▶ 2. iplense 检测 (IPv4)           [执行后按回车返回本层]
+│   │               ├── [输入 2] ──▶ 2. 融合怪测试                   [执行后按回车返回检测类菜单]
+│   │               ├── [输入 3] ──▶ 3. NQ 测试                      [执行后按回车返回检测类菜单]
+│   │               ├── [输入 4] ──▶ 4. TQ 测试                      [执行后按回车返回检测类菜单]
+│   │               └── [输入 5] ──▶ 5. 指定区域测速（默认北京）       [执行后按回车返回检测类菜单]
 │   │
 │   ├── [输入 2] ──▶ 一级子菜单：2. 配置类 菜单 (menu_config)
 │   │               提示词：请输入选项 [0-5]: 
 │   │               无效输入：无效输入，请输入 0-5 之间的数字。  |  [输入 0 / EOF]：返回主菜单
-│   │               ├── [输入 1] ──▶ 1. 一键安装常用依赖                        [执行后按回车返回配置类菜单]
-│   │               ├── [输入 2] ──▶ 2. 一键修改 SSH 端口                       [执行后按回车返回配置类菜单]
-│   │               ├── [输入 3] ──▶ 3. 一键切换 SSH 密码/密钥登录               [执行后按回车返回配置类菜单]
-│   │               ├── [输入 4] ──▶ 4. 一键设定定时重启（每日/每周/每月）        [执行后按回车返回配置类菜单]
-│   │               └── [输入 5] ──▶ 5. 一键修改系统时区（北京时间）              [执行后按回车返回配置类菜单]
+│   │               ├── [输入 1] ──▶ 1. 一键安装常用依赖                            [执行后按回车返回配置类菜单]
+│   │               ├── [输入 2] ──▶ 2. 一键修改 SSH 端口                           [执行后按回车返回配置类菜单]
+│   │               ├── [输入 3] ──▶ 3. 一键切换 SSH 密码/密钥登录                   [执行后按回车返回配置类菜单]
+│   │               ├── [输入 4] ──▶ 4. 一键设定定时重启（每日/每周/每月）            [执行后按回车返回配置类菜单]
+│   │               └── [输入 5] ──▶ 5. 一键修改系统时区（Asia/Shanghai CST, +8）   [执行后按回车返回配置类菜单]
 │   │
 │   ├── [输入 3] ──▶ 一级子菜单：3. 系统类 菜单 (menu_system)
 │   │               提示词：请输入选项 [0-2]: 
@@ -100,17 +100,17 @@
 
 ### 【1. 检测类】
 
-#### 节点 `1 -> 1 -> 1`：`1. 网络质量 / IP 体检脚本 (Check.Place)`（`check_ip_quality_checkplace`）
+#### 节点 `1 -> 1 -> 1`：`1. IP质量体检脚本(IPv4、IPv6)`（`check_ip_quality_checkplace`）
 - **前置校验与用户交互**：校验 root 权限（`require_root`）；无额外交互输入。
 - **核心执行动作/命令原文**：
-  `run_remote_script "1.1.1 Check.Place 体检" "https://Check.Place" -I`（内部下载至 `/tmp/debian12menu_remote.XXXXXX.sh` 校验后子 Shell 执行 `bash "$tmp" -I` 并清理）
-- **执行结果反馈**：执行前打印 `[1.1.1] 正在运行 Check.Place 网络质量 / IP 体检脚本...`；下载/依赖/语法异常由 `run_remote_script` 输出红色报错；无快捷指令提醒；结束后调用 `pause_and_continue`（`按回车键继续...`）返回 `1.1 IP 质量体检 菜单`。
+  `run_remote_script "1.1.1 IP质量体检脚本(IPv4、IPv6)" "https://Check.Place" -I`（内部下载至 `/tmp/debian12menu_remote.XXXXXX.sh` 校验后子 Shell 执行 `bash "$tmp" -I` 并清理）
+- **执行结果反馈**：执行前打印 `[1.1.1] 正在运行 IP质量体检脚本(IPv4、IPv6)...`；下载/依赖/语法异常由 `run_remote_script` 输出红色报错；无快捷指令提醒；结束后调用 `pause_and_continue`（`按回车键继续...`）返回 `1.1 IP质量、解锁 菜单`。
 
-#### 节点 `1 -> 1 -> 2`：`2. iplense 检测 (中文 / IPv4)`（`check_ip_quality_iplense`）
+#### 节点 `1 -> 1 -> 2`：`2. iplense 检测 (IPv4)`（`check_ip_quality_iplense`）
 - **前置校验与用户交互**：校验 root 权限（`require_root`）；无额外交互输入。
 - **核心执行动作/命令原文**：
-  `run_remote_script "1.1.2 iplense 检测" "https://iplense.cc/cli" -l zh -4`（子 Shell 执行 `bash "$tmp" -l zh -4` 并清理）
-- **执行结果反馈**：执行前打印 `[1.1.2] 正在运行 iplense 检测...`；异常由 `run_remote_script` 报错；无快捷指令提醒；结束后 `按回车键继续...` 返回 `1.1 IP 质量体检 菜单`。
+  `run_remote_script "1.1.2 iplense 检测 (IPv4)" "https://iplense.cc/cli" -l zh -4`（子 Shell 执行 `bash "$tmp" -l zh -4` 并清理）
+- **执行结果反馈**：执行前打印 `[1.1.2] 正在运行 iplense 检测 (IPv4)...`；异常由 `run_remote_script` 报错；无快捷指令提醒；结束后 `按回车键继续...` 返回 `1.1 IP质量、解锁 菜单`。
 
 #### 节点 `1 -> 2`：`2. 融合怪测试`（`check_ecs`）
 - **前置校验与用户交互**：校验 root 权限（`require_root`）；无额外交互输入。
@@ -130,11 +130,11 @@
   `run_remote_script "1.4 TQ 测试" "https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh"`
 - **执行结果反馈**：执行前打印 `[1.4] 正在运行 TcpQuality (TQ) 测试...`；异常由 `run_remote_script` 报错；无快捷指令提醒；结束后 `按回车键继续...` 返回 `1. 检测类 菜单`。
 
-#### 节点 `1 -> 5`：`5. 北京地区测速`（`check_beijing_speed`）
+#### 节点 `1 -> 5`：`5. 指定区域测速（默认北京）`（`check_beijing_speed`）
 - **前置校验与用户交互**：校验 root 权限（`require_root`）；无额外交互输入。
 - **核心执行动作/命令原文**：
-  `run_remote_script "1.5 北京地区测速" "https://sq.yolo2.cc/run" -i`
-- **执行结果反馈**：执行前打印 `[1.5] 正在运行北京地区测速...`；异常由 `run_remote_script` 报错；无快捷指令提醒；结束后 `按回车键继续...` 返回 `1. 检测类 菜单`。
+  `run_remote_script "1.5 指定区域测速（默认北京）" "https://sq.yolo2.cc/run" -i`
+- **执行结果反馈**：执行前打印 `[1.5] 正在运行指定区域测速（默认北京）...`；异常由 `run_remote_script` 报错；无快捷指令提醒；结束后 `按回车键继续...` 返回 `1. 检测类 菜单`。
 
 ---
 
@@ -155,7 +155,7 @@
   2. 提示：`请输入新的 SSH 端口号 [1-65535]（直接回车取消）: `（直接回车取消；校验 `^[1-9][0-9]*$` 且 `1..65535` 且不得与现有端口相同）。
   3. 端口占用预检：`ss -lnt 2>/dev/null | awk 'NR>1 {print $4}' | grep -qE "[:.]${new_port}\$"`（已被占用则报错中止，不修改任何配置）。
   4. 进入第一阶段前备份 `/etc/ssh/sshd_config` 与 `/etc/ssh/sshd_config.d` 并注册 `trap 'ssh_trap_rollback' INT TERM HUP`。
-  5. 第二阶段提示：`新端口测试登录是否成功？确认删除旧端口并保存请按 y，取消并回退请按 N [y/N]: `（遇 EOF 默认按 `N` 回滚）。
+  5. 第二阶段提示：`新端口测试登录是否成功？[y/N]: `（遇 EOF 默认按 `N` 回滚）。
 - **核心执行动作/命令原文**：
   - 第一阶段：清理主配置与 `.d/*.conf` 中旧 `Port` 并在全局区写入新旧全部 `Port` → `sshd -t` → `reload_or_restart_ssh_service`（优先 `systemctl reload ssh` / `sshd`，失败回退 `restart`）。
   - 第二阶段（输入 `y|Y`）：仅保留 `Port <new_port>` → `sshd -t` → `reload_or_restart_ssh_service` → 解除 `trap` 并清理备份目录。
@@ -170,7 +170,7 @@
      - 仅命中非核心用户时提示：`确认仍要继续关闭密码登录？输入 y/yes 继续，直接回车取消 [y/N]: `（不区分大小写）。
      - 未命中任何公钥时列出已查路径并提示：`确认强制继续请输入 y/yes，直接回车取消 [y/N]: `（不区分大小写）。
   4. **选 `2` 或 `3` 时**：若当前 `PermitRootLogin != yes`，提示：`是否一并将 PermitRootLogin 设为 yes 以允许 root 密码登录？[y/N]: `。
-  5. 备份配置并注册 `trap 'ssh_trap_rollback' INT TERM HUP`。选 `1` 或 `2` 时进入两阶段流程，第二阶段提示：`新登录方式测试是否成功？确认关闭旧登录方式并保存请按 y，取消并回退请按 N [y/N]: `（遇 EOF 默认按 `N` 回滚）。
+  5. 备份配置并注册 `trap 'ssh_trap_rollback' INT TERM HUP`。选 `1` 或 `2` 时进入两阶段流程，第二阶段提示：`新登录方式测试是否成功？[y/N]: `（遇 EOF 默认按 `N` 回滚）。
 - **核心执行动作/命令原文**：
   - 选 `3`（单阶段）：`set_ssh_auth_options "yes" "yes"`（及可选 `set_ssh_root_login "yes"`）→ `sshd -t` → `reload_or_restart_ssh_service`。
   - 选 `1` / `2` 第一阶段：`set_ssh_auth_options "yes" "yes"`（若确认允许 root 密码登录则同步 `set_ssh_root_login "yes"`）→ `sshd -t` → `reload_or_restart_ssh_service`。
@@ -193,7 +193,7 @@
   - 选 `3`：`grep -vF "# debian12menu-auto-reboot" /etc/crontab` 过滤写回 `/etc/crontab`。
 - **执行结果反馈**：设置成功打印 `已设置 <周期> <HH:MM>（<时区说明>）自动重启（旧标记任务已自动清理）。` 及完整 `写入规则：...`；查看/清除分别打印任务行、未设置提示或清除成功提示；结束后 `按回车键继续...` 返回 `2. 配置类 菜单`。
 
-#### 节点 `2 -> 5`：`5. 一键修改系统时区（北京时间）`（`config_set_timezone`）
+#### 节点 `2 -> 5`：`5. 一键修改系统时区（Asia/Shanghai CST, +8）`（`config_set_timezone`）
 - **前置校验与用户交互**：校验 root 权限；无交互输入。优先调用 `get_current_timezone` 读取 `/etc/localtime` 实际指向（无软链时回退 `timedatectl show -p Timezone --value` 仅作展示）；若 `/etc/localtime` 已指向 `Asia/Shanghai` 且 `/etc/timezone` 无冲突，直接提示跳过返回 `0`。
 - **核心执行动作/命令原文**：
   - 若 `/usr/share/zoneinfo/Asia/Shanghai` 缺失：`apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y tzdata`（并再次断言文件存在）。
@@ -323,7 +323,7 @@
 - **前置校验与用户交互**：
   1. 校验 root 权限；调用 `download_script_to_temp` 拉取并校验 `$REPO_RAW_URL`（非占位符、`curl -fsSL`/`wget`、首行 shebang、`bash -n` 语法）。
   2. 提取远程 `SCRIPT_VERSION`：若无法解析则报错中止；若等于当前版本则提示已是最新并返回 `0`；若 `sort -V` 判定远程版本低于当前版本则提示跳过以防降级并返回 `0`。
-  3. 仅当远程版本更高时，展示版本变化并提示：`确认覆盖更新 /usr/local/bin/debian12 并重启菜单？[y/N]: `（遇 EOF 默认 `N`）。
+  3. 仅当远程版本更高时，展示版本变化并提示：`确认覆盖更新并重启菜单？[y/N]: `（遇 EOF 默认 `N`）。
 - **核心执行动作/命令原文**：
   - 备份旧版：`cp -a /usr/local/bin/debian12 /usr/local/bin/debian12.bak`
   - 覆盖安装并重启：`install -m 755 "$tmp_script" /usr/local/bin/debian12` → `exec /usr/local/bin/debian12`

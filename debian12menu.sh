@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.2.8"
+SCRIPT_VERSION="1.2.9"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -672,7 +672,7 @@ update_self() {
 
     echo -e "${CYAN}发现新版本：当前 ${YELLOW}${SCRIPT_VERSION}${CYAN} -> 远程 ${GREEN}${remote_ver}${PLAIN}"
     local update_confirm=""
-    read_menu_choice "确认覆盖更新 ${SHORTCUT_PATH} 并重启菜单？[y/N]: " update_confirm || update_confirm="N"
+    read_menu_choice "确认覆盖更新并重启菜单？[y/N]: " update_confirm || update_confirm="N"
     case "$update_confirm" in
         y|Y) ;;
         *)
@@ -702,27 +702,27 @@ update_self() {
 # 说明：所有第三方测速/检测脚本均使用独立子 Shell 隔离执行
 # ==============================================================================
 
-# 1.1 IP 质量体检（三级子菜单）
+# 1.1 IP质量、解锁（三级子菜单）
 check_ip_quality_checkplace() {
     require_root || return 1
-    echo -e "${CYAN}[1.1.1] 正在运行 Check.Place 网络质量 / IP 体检脚本...${PLAIN}"
-    run_remote_script "1.1.1 Check.Place 体检" "https://Check.Place" -I
+    echo -e "${CYAN}[1.1.1] 正在运行 IP质量体检脚本(IPv4、IPv6)...${PLAIN}"
+    run_remote_script "1.1.1 IP质量体检脚本(IPv4、IPv6)" "https://Check.Place" -I
 }
 
 check_ip_quality_iplense() {
     require_root || return 1
-    echo -e "${CYAN}[1.1.2] 正在运行 iplense 检测...${PLAIN}"
-    run_remote_script "1.1.2 iplense 检测" "https://iplense.cc/cli" -l zh -4
+    echo -e "${CYAN}[1.1.2] 正在运行 iplense 检测 (IPv4)...${PLAIN}"
+    run_remote_script "1.1.2 iplense 检测 (IPv4)" "https://iplense.cc/cli" -l zh -4
 }
 
 check_ip_quality() {
     while true; do
         echo ""
         echo -e "${CYAN}========================================${PLAIN}"
-        echo -e "${CYAN}          1.1 IP 质量体检 菜单          ${PLAIN}"
+        echo -e "${CYAN}          1.1 IP质量、解锁 菜单         ${PLAIN}"
         echo -e "${CYAN}========================================${PLAIN}"
-        echo "  1. 网络质量 / IP 体检脚本 (Check.Place)"
-        echo "  2. iplense 检测 (中文 / IPv4)"
+        echo "  1. IP质量体检脚本(IPv4、IPv6)"
+        echo "  2. iplense 检测 (IPv4)"
         echo "----------------------------------------"
         echo "  0. 返回检测类菜单"
         echo -e "${CYAN}========================================${PLAIN}"
@@ -731,11 +731,11 @@ check_ip_quality() {
 
         case "$ip_choice" in
             1)
-                run_or_preview "1.1.1 网络质量 / IP 体检脚本 (Check.Place)" check_ip_quality_checkplace
+                run_or_preview "1.1.1 IP质量体检脚本(IPv4、IPv6)" check_ip_quality_checkplace
                 pause_and_continue
                 ;;
             2)
-                run_or_preview "1.1.2 iplense 检测 (中文 / IPv4)" check_ip_quality_iplense
+                run_or_preview "1.1.2 iplense 检测 (IPv4)" check_ip_quality_iplense
                 pause_and_continue
                 ;;
             0)
@@ -769,11 +769,11 @@ check_tq() {
     run_remote_script "1.4 TQ 测试" "https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh"
 }
 
-# 1.5 北京地区测速
+# 1.5 指定区域测速（默认北京）
 check_beijing_speed() {
     require_root || return 1
-    echo -e "${CYAN}[1.5] 正在运行北京地区测速...${PLAIN}"
-    run_remote_script "1.5 北京地区测速" "https://sq.yolo2.cc/run" -i
+    echo -e "${CYAN}[1.5] 正在运行指定区域测速（默认北京）...${PLAIN}"
+    run_remote_script "1.5 指定区域测速（默认北京）" "https://sq.yolo2.cc/run" -i
 }
 
 # ==============================================================================
@@ -955,7 +955,7 @@ config_change_ssh_port() {
 
     # ---------- 第二阶段：人工确认与清理/回滚 ----------
     local confirm=""
-    read_menu_choice "新端口测试登录是否成功？确认删除旧端口并保存请按 y，取消并回退请按 N [y/N]: " confirm || confirm="N"
+    read_menu_choice "新端口测试登录是否成功？[y/N]: " confirm || confirm="N"
     [[ "$_SSH_ABORT" -eq 1 ]] && return 130
 
     case "$confirm" in
@@ -1133,7 +1133,7 @@ config_toggle_ssh_auth() {
 
     # ---------- 第二阶段：人工确认与收口/回滚 ----------
     local confirm=""
-    read_menu_choice "新登录方式测试是否成功？确认关闭旧登录方式并保存请按 y，取消并回退请按 N [y/N]: " confirm || confirm="N"
+    read_menu_choice "新登录方式测试是否成功？[y/N]: " confirm || confirm="N"
     [[ "$_SSH_ABORT" -eq 1 ]] && return 130
 
     case "$confirm" in
@@ -1331,7 +1331,7 @@ config_scheduled_reboot() {
     esac
 }
 
-# 2.5 一键修改系统时区（北京时间）
+# 2.5 一键修改系统时区（Asia/Shanghai CST, +8）
 # 注：2.4 config_scheduled_reboot 也会在需要校准北京时间时联动调用本函数
 config_set_timezone() {
     require_root || return 1
@@ -2002,11 +2002,11 @@ menu_check() {
         echo -e "${CYAN}========================================${PLAIN}"
         echo -e "${CYAN}           1. 检测类 菜单               ${PLAIN}"
         echo -e "${CYAN}========================================${PLAIN}"
-        echo "  1. IP 质量体检"
+        echo "  1. IP质量、解锁"
         echo "  2. 融合怪测试"
         echo "  3. NQ 测试"
         echo "  4. TQ 测试"
-        echo "  5. 北京地区测速"
+        echo "  5. 指定区域测速（默认北京）"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
         echo -e "${CYAN}========================================${PLAIN}"
@@ -2030,7 +2030,7 @@ menu_check() {
                 pause_and_continue
                 ;;
             5)
-                run_or_preview "1.5 北京地区测速" check_beijing_speed
+                run_or_preview "1.5 指定区域测速（默认北京）" check_beijing_speed
                 pause_and_continue
                 ;;
             0)
@@ -2054,7 +2054,7 @@ menu_config() {
         echo "  2. 一键修改 SSH 端口"
         echo "  3. 一键切换 SSH 密码/密钥登录"
         echo "  4. 一键设定定时重启（每日/每周/每月）"
-        echo "  5. 一键修改系统时区（北京时间）"
+        echo "  5. 一键修改系统时区（Asia/Shanghai CST, +8）"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
         echo -e "${CYAN}========================================${PLAIN}"
@@ -2079,7 +2079,7 @@ menu_config() {
                 pause_and_continue
                 ;;
             5)
-                run_or_preview "2.5 一键修改系统时区（北京时间）" config_set_timezone
+                run_or_preview "2.5 一键修改系统时区（Asia/Shanghai CST, +8）" config_set_timezone
                 pause_and_continue
                 ;;
             0)
