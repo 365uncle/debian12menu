@@ -107,6 +107,8 @@ debian12
 
 ## 4. 迭代记录
 
+- **v1.2.6** (`2026-11-29`)
+  - 优化 `2.3` 公钥预检交互确认（`detect_ssh_authorized_keys`）：强制继续与非核心用户确认改为不区分大小写，统一兼容 `y` / `Y` / `yes` / `YES`，消除仅认全大写 `YES` 导致的误取消。
 - **v1.2.5** (`2026-11-29`)
   - 重构 `2.3` 公钥预检逻辑（新增 `detect_ssh_authorized_keys`）：从硬编码 `/root/.ssh/authorized_keys` 升级为读取 `sshd -T` 实际生效配置，完整支持 `AuthorizedKeysCommand`、`TrustedUserCAKeys`、自定义 `AuthorizedKeysFile`（自动展开 `%h`/`%u`/`%%` 与相对路径），并追踪 `root`、`$SUDO_USER`、`su`/`logname` 及本地可登录用户；未命中时列出全部已查路径并提供输入 `YES` 强制进入双开测试的兜底机制，彻底避免已用密钥登录却被误拦。
 - **v1.2.4** (`2026-11-29`)

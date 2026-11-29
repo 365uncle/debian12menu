@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.2.5"
+SCRIPT_VERSION="1.2.6"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -492,11 +492,14 @@ detect_ssh_authorized_keys() {
             echo -e "${YELLOW}注意：以上命中的公钥均不属于 root 或当前登录用户（命中用户：${found_users[*]}）。${PLAIN}"
             echo -e "${YELLOW}关闭密码登录后，您将无法直接使用 root 密码登录，需使用上述用户密钥登录。${PLAIN}"
             local non_crit_confirm=""
-            read_menu_choice "确认仍要继续关闭密码登录？输入 YES 继续，直接回车取消: " non_crit_confirm || non_crit_confirm=""
-            if [[ "$non_crit_confirm" != "YES" ]]; then
-                echo -e "${RED}已取消关闭密码登录。${PLAIN}"
-                return 1
-            fi
+            read_menu_choice "确认仍要继续关闭密码登录？输入 y/yes 继续，直接回车取消 [y/N]: " non_crit_confirm || non_crit_confirm=""
+            case "${non_crit_confirm,,}" in
+                y|yes) ;;
+                *)
+                    echo -e "${RED}已取消关闭密码登录。${PLAIN}"
+                    return 1
+                    ;;
+            esac
         fi
         return 0
     fi
@@ -517,11 +520,13 @@ detect_ssh_authorized_keys() {
 
     echo -e "${YELLOW}若您确认当前已通过其他方式（如特殊 PAM/硬件/外部认证）具备可用密钥登录，可强制进入【第一阶段双开测试】（失败可随时回退）。${PLAIN}"
     local force_confirm=""
-    read_menu_choice "输入 YES 强制继续，直接回车取消: " force_confirm || force_confirm=""
-    if [[ "$force_confirm" == "YES" ]]; then
-        echo -e "${YELLOW}已由用户确认强制继续，进入第一阶段双开测试（请务必新开终端验证密钥登录）。${PLAIN}"
-        return 0
-    fi
+    read_menu_choice "确认强制继续请输入 y/yes，直接回车取消 [y/N]: " force_confirm || force_confirm=""
+    case "${force_confirm,,}" in
+        y|yes)
+            echo -e "${YELLOW}已由用户确认强制继续，进入第一阶段双开测试（请务必新开终端验证密钥登录）。${PLAIN}"
+            return 0
+            ;;
+    esac
 
     echo -e "${RED}为防止 SSH 锁死，已取消关闭密码登录。请先配置好公钥后再试。${PLAIN}"
     return 1
