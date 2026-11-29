@@ -81,11 +81,11 @@ debian12
 ### 2. 配置类 (`menu_config`)
 | 编号 | 功能名称 | 函数名 | 状态 |
 | :--- | :--- | :--- | :--- |
-| 2.1 | 一键安装常用依赖 | `config_install_deps` | ✅ 已完成 |
-| 2.2 | 一键修改 SSH 端口（两阶段双保险防锁死） | `config_change_ssh_port` | ✅ 已完成 |
-| 2.3 | 一键切换 SSH 密码/密钥登录（两阶段双保险防锁死） | `config_toggle_ssh_auth` | ✅ 已完成 |
-| 2.4 | 一键设定定时重启（每日 / 每周 / 每月，默认北京时间） | `config_scheduled_reboot` | ✅ 已完成 |
-| 2.5 | 一键修改系统时区（Asia/Shanghai CST, +8） | `config_set_timezone` | ✅ 已完成 |
+| 2.1 | 安装常用依赖 | `config_install_deps` | ✅ 已完成 |
+| 2.2 | 修改 SSH 端口（两阶段双保险防锁死） | `config_change_ssh_port` | ✅ 已完成 |
+| 2.3 | 修改 SSH 登陆方式（密码/密钥）（两阶段双保险防锁死） | `config_toggle_ssh_auth` | ✅ 已完成 |
+| 2.4 | 设定定时重启（每日 / 每周 / 每月，默认北京时间） | `config_scheduled_reboot` | ✅ 已完成 |
+| 2.5 | 修改系统时区（CST, +8） | `config_set_timezone` | ✅ 已完成 |
 
 ### 3. 系统类 (`menu_system`)
 | 编号 | 功能名称 | 函数名 | 状态 |
@@ -108,26 +108,28 @@ debian12
 
 ## 4. 迭代记录
 
+- **v1.2.10** (`2026-11-29`)
+  - 精简【2. 配置类】全部 5 项菜单与标题文案（同步更新 `debian12menu.sh`、`LOGIC_TREE.md`、`README.md`）：`安装常用依赖`、`修改 SSH 端口`、`修改 SSH 登陆方式（密码/密钥）`、`设定定时重启`、`修改系统时区（CST, +8）`。
 - **v1.2.9** (`2026-11-29`)
-  - 统一精简与优化菜单标题及交互提示语（同步更新 `debian12menu.sh`、`LOGIC_TREE.md` 与 `README.md`）：更新确认精简为 `确认覆盖更新并重启菜单？[y/N]:`；检测类调整为 `IP质量、解锁`（含 `IP质量体检脚本(IPv4、IPv6)` 与 `iplense 检测 (IPv4)`）及 `指定区域测速（默认北京）`；时区项调整为 `一键修改系统时区（Asia/Shanghai CST, +8）`；SSH 端口与认证方式两阶段确认提示分别精简为 `新端口测试登录是否成功？[y/N]:` 与 `新登录方式测试是否成功？[y/N]:`。
+  - 统一精简与优化菜单标题及交互提示语（同步更新 `debian12menu.sh`、`LOGIC_TREE.md` 与 `README.md`）：更新确认精简为 `确认覆盖更新并重启菜单？[y/N]:`；检测类调整为 `IP质量、解锁`（含 `IP质量体检脚本(IPv4、IPv6)` 与 `iplense 检测 (IPv4)`）及 `指定区域测速（默认北京）`；时区项调整为 `修改系统时区（CST, +8）`；SSH 端口与认证方式两阶段确认提示分别精简为 `新端口测试登录是否成功？[y/N]:` 与 `新登录方式测试是否成功？[y/N]:`。
 - **v1.2.8** (`2026-11-29`)
   - 精简全部子菜单显示文本与输入匹配规则：移除菜单项中的 `[1.1]`~`[4.7]` 层级方括号前缀，统一改用纯数字序号展示；删除 `case` 中带小数点编号（如 `1.1`、`4.1`）的重复匹配分支，仅保留单数字序号输入。
   - 新增并同步 [LOGIC_TREE.md](./LOGIC_TREE.md)《脚本菜单层级与交互逻辑关系文档》。
 - **v1.2.7** (`2026-11-29`)
-  - 升级 `2.4 一键设定定时重启`（`config_scheduled_reboot`）：支持自由选择 **每日 / 每周（周一~周日）/ 每月（1~31号）** 重启周期；所有参数校验通过后再通过共享函数 `get_current_timezone` 检测时区，非北京时间时明确告知影响并默认 `[Y/n]` 联动 `2.5` 校准为 `Asia/Shanghai` 与重启 `cron`，避免中途取消产生副作用。
+  - 升级 `2.4 设定定时重启`（`config_scheduled_reboot`）：支持自由选择 **每日 / 每周（周一~周日）/ 每月（1~31号）** 重启周期；所有参数校验通过后再通过共享函数 `get_current_timezone` 检测时区，非北京时间时明确告知影响并默认 `[Y/n]` 联动 `2.5` 校准为 `Asia/Shanghai` 与重启 `cron`，避免中途取消产生副作用。
 - **v1.2.6** (`2026-11-29`)
   - 优化 `2.3` 公钥预检交互确认（`detect_ssh_authorized_keys`）：强制继续与非核心用户确认改为不区分大小写，统一兼容 `y` / `Y` / `yes` / `YES`，消除仅认全大写 `YES` 导致的误取消。
 - **v1.2.5** (`2026-11-29`)
   - 重构 `2.3` 公钥预检逻辑（新增 `detect_ssh_authorized_keys`）：从硬编码 `/root/.ssh/authorized_keys` 升级为读取 `sshd -T` 实际生效配置，完整支持 `AuthorizedKeysCommand`、`TrustedUserCAKeys`、自定义 `AuthorizedKeysFile`（自动展开 `%h`/`%u`/`%%` 与相对路径），并追踪 `root`、`$SUDO_USER`、`su`/`logname` 及本地可登录用户；未命中时列出全部已查路径并提供输入 `YES` 强制进入双开测试的兜底机制，彻底避免已用密钥登录却被误拦。
 - **v1.2.4** (`2026-11-29`)
-  - 在【2. 配置类】新增 `2.5 一键修改系统时区（Asia/Shanghai CST, +8）`（`config_set_timezone`）：以 `/etc/localtime` 为真实时区判定首选，优先使用 `timedatectl set-timezone Asia/Shanghai`（无 systemd 容器分步兜底并统一复验 `/etc/localtime`），缺时区文件时自动 `--reinstall` 补装 `tzdata` 并断言存在，修改后联动重启运行中的 `cron` 服务且使用 `LC_ALL=C` 稳定展示状态。
+  - 在【2. 配置类】新增 `2.5 修改系统时区（CST, +8）`（`config_set_timezone`）：以 `/etc/localtime` 为真实时区判定首选，优先使用 `timedatectl set-timezone Asia/Shanghai`（无 systemd 容器分步兜底并统一复验 `/etc/localtime`），缺时区文件时自动 `--reinstall` 补装 `tzdata` 并断言存在，修改后联动重启运行中的 `cron` 服务且使用 `LC_ALL=C` 稳定展示状态。
 - **v1.2.3** (`2026-11-29`)
   - 落地第三轮复核全部修复项（`R01 ~ R05`）：
     - 新增 `is_pkg_installed`（`dpkg-query -W -f='${Status}'` 严格校验 `install ok installed`），替代 `dpkg -s` 避免已卸载保留配置态误判，并对 `curl`/`wget`/`bash` 增加 `command -v` 二进制双保险校验；将 `ca-certificates` 保留回常用依赖列表（共 12 项），保障极简镜像下 HTTPS 证书可用。
     - `install_shortcut` 缺失 `curl` 自动补装前输出友好进度提示，失败时给出明确警告而非黑屏静默等待。
     - 加固 `README.md` 首次一键运行命令（补齐 `curl -fsSL` 与 `curl` 安装失败拦截，收敛绝对化表述）。
 - **v1.2.2** (`2026-11-29`)
-  - 精准调整 `2.1 一键安装常用依赖`：检测包列表固定为 11 项（`curl`、`wget`、`bash`、`sudo`、`iperf3`、`tcpdump`、`traceroute`、`mtr-tiny`、`nano`、`tar`、`cron`），通过 `dpkg -s` 逐项过滤已安装包，全部已安装时直接跳过且不执行 `apt-get update`，仅对缺失包增量安装。
+  - 精准调整 `2.1 安装常用依赖`：检测包列表固定为 11 项（`curl`、`wget`、`bash`、`sudo`、`iperf3`、`tcpdump`、`traceroute`、`mtr-tiny`、`nano`、`tar`、`cron`），通过 `dpkg -s` 逐项过滤已安装包，全部已安装时直接跳过且不执行 `apt-get update`，仅对缺失包增量安装。
   - `install_shortcut` 增加启动静默 `curl` 补装检测（已安装则跳过）。
   - 更新 `README.md` 首次一键运行命令，内置前置 `curl` 自检逻辑。
 - **v1.2.1** (`2026-11-28`)

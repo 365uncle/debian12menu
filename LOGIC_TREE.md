@@ -1,6 +1,6 @@
 # 《脚本菜单层级与交互逻辑关系文档》
 
-> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.2.9"`，共 2,249 行）
+> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.2.10"`，共 2,249 行）
 > **快捷指令目标路径**：`SHORTCUT_PATH="/usr/local/bin/debian12"`
 > **远程仓库地址**：`REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"`
 > **文档原则**：100% 忠于源码原文，所有菜单项名称、编号、交互提示词、分支逻辑与核心执行命令均直接提取自当前脚本代码。
@@ -15,7 +15,7 @@
 
 ### 1. 运行模式与命令行参数解析（`init_runtime_mode "$@"`，L63-L93）
 - `--help` / `-h`：调用 `show_help` 打印帮助信息后 `exit 0`。
-- `--version` / `-v`：打印 `debian12menu.sh v1.2.9` 后 `exit 0`。
+- `--version` / `-v`：打印 `debian12menu.sh v1.2.10` 后 `exit 0`。
 - `--preview` / `-p`：强制设置 `PREVIEW_MODE=1`，打印：`【本地预览模式】已通过 --preview 参数启用纯菜单 UI 预览模式（仅模拟提示，不修改系统）。`
 - 其他未知参数：打印 `提示：已忽略未知参数 '<参数>'（使用 --help 查看支持的参数）。` 并继续。
 - **非 Linux 自动降级**：若未传 `--preview` 且 `uname -s` 结果不为 `Linux`，自动设 `PREVIEW_MODE=1`，打印：`【本地预览模式】检测到非 Linux 环境 (<os_name>)，已自动进入纯菜单 UI 预览模式。` 及 `所有各级菜单可正常交互跳转，点击具体功能仅打印模拟提示，不会修改本机系统。`
@@ -41,7 +41,7 @@
 ```text
 脚本入口 main() -> init_runtime_mode() -> install_shortcut() -> main_menu()
 │
-├── 主菜单：Debian 12 VPS 运维管理菜单 (1.2.9)[ [预览模式]]
+├── 主菜单：Debian 12 VPS 运维管理菜单 (1.2.10)[ [预览模式]]
 │   提示词：请输入选项 [0-4, 9]: 
 │   无效输入：无效输入，请输入 0-4 或 9。  |  EOF：exit 0
 │   │
@@ -61,11 +61,11 @@
 │   ├── [输入 2] ──▶ 一级子菜单：2. 配置类 菜单 (menu_config)
 │   │               提示词：请输入选项 [0-5]: 
 │   │               无效输入：无效输入，请输入 0-5 之间的数字。  |  [输入 0 / EOF]：返回主菜单
-│   │               ├── [输入 1] ──▶ 1. 一键安装常用依赖                            [执行后按回车返回配置类菜单]
-│   │               ├── [输入 2] ──▶ 2. 一键修改 SSH 端口                           [执行后按回车返回配置类菜单]
-│   │               ├── [输入 3] ──▶ 3. 一键切换 SSH 密码/密钥登录                   [执行后按回车返回配置类菜单]
-│   │               ├── [输入 4] ──▶ 4. 一键设定定时重启（每日/每周/每月）            [执行后按回车返回配置类菜单]
-│   │               └── [输入 5] ──▶ 5. 一键修改系统时区（Asia/Shanghai CST, +8）   [执行后按回车返回配置类菜单]
+│   │               ├── [输入 1] ──▶ 1. 安装常用依赖                     [执行后按回车返回配置类菜单]
+│   │               ├── [输入 2] ──▶ 2. 修改 SSH 端口                    [执行后按回车返回配置类菜单]
+│   │               ├── [输入 3] ──▶ 3. 修改 SSH 登陆方式（密码/密钥）    [执行后按回车返回配置类菜单]
+│   │               ├── [输入 4] ──▶ 4. 设定定时重启                     [执行后按回车返回配置类菜单]
+│   │               └── [输入 5] ──▶ 5. 修改系统时区（CST, +8）          [执行后按回车返回配置类菜单]
 │   │
 │   ├── [输入 3] ──▶ 一级子菜单：3. 系统类 菜单 (menu_system)
 │   │               提示词：请输入选项 [0-2]: 
@@ -140,7 +140,7 @@
 
 ### 【2. 配置类】
 
-#### 节点 `2 -> 1`：`1. 一键安装常用依赖`（`config_install_deps`）
+#### 节点 `2 -> 1`：`1. 安装常用依赖`（`config_install_deps`）
 - **前置校验与用户交互**：校验 root 权限（`require_root`）；无交互输入。逐项对固定 12 个包（`curl wget bash sudo ca-certificates iperf3 tcpdump traceroute mtr-tiny nano tar cron`）执行 `dpkg-query -W -f='${Status}' "$pkg"` 严格判定 `install ok installed`，其中对 `curl`、`wget`、`bash` 额外追加 `command -v` 二进制存在校验，收集缺失项至 `missing_pkgs`。
 - **核心执行动作/命令原文**：
   - 若 `missing_pkgs` 为空：不执行 `apt-get update`，直接返回。
@@ -149,7 +149,7 @@
     `DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing_pkgs[@]}"`
 - **执行结果反馈**：检查阶段逐包打印 `[跳过] <pkg> 已安装，跳过` 或 `[缺失] <pkg> 未安装，加入待安装列表`；全部已装时打印 `所有常用依赖均已安装，跳过安装。`；安装后逐包复检并打印 `[OK] <pkg> 已安装`（`curl`/`wget`/`bash` 附带路径）、`[异常]` 或 `[失败]`；`apt-get` 失败时打印对应红色报错；结束后 `按回车键继续...` 返回 `2. 配置类 菜单`。
 
-#### 节点 `2 -> 2`：`2. 一键修改 SSH 端口`（`config_change_ssh_port`）
+#### 节点 `2 -> 2`：`2. 修改 SSH 端口`（`config_change_ssh_port`）
 - **前置校验与用户交互**：
   1. 校验 root 权限、`command -v sshd` 及 `sshd -T 2>/dev/null | grep -i '^port ' | awk '{print $2}'` 读取当前生效端口。
   2. 提示：`请输入新的 SSH 端口号 [1-65535]（直接回车取消）: `（直接回车取消；校验 `^[1-9][0-9]*$` 且 `1..65535` 且不得与现有端口相同）。
@@ -162,7 +162,7 @@
   - 第二阶段（非 `y|Y` 或任一阶段校验/重载失败或中断信号）：`restore_ssh_configs "$backup_dir"` → `reload_or_restart_ssh_service` → 清理备份目录。
 - **执行结果反馈**：第一阶段成功打印黄色醒目提示，要求不要关闭当前窗口并用新端口新开终端测试；收口成功打印 `SSH 端口修改完成！当前最终生效端口：` 及 `sshd -T | grep -i '^port '`；取消则打印 `已取消操作并回退至原端口。` 及原端口；结束后 `按回车键继续...` 返回 `2. 配置类 菜单`。
 
-#### 节点 `2 -> 3`：`3. 一键切换 SSH 密码/密钥登录`（`config_toggle_ssh_auth`）
+#### 节点 `2 -> 3`：`3. 修改 SSH 登陆方式（密码/密钥）`（`config_toggle_ssh_auth`）
 - **前置校验与用户交互**：
   1. 校验 root 权限与 `sshd` 存在，打印当前 `sshd -T` 中的 `permitrootlogin`、`passwordauthentication`、`pubkeyauthentication`、`kbdinteractiveauthentication`。
   2. 列出子选项：`1. 切换为仅密钥登录（安全模式：先双开测试，确认后再关密码）`、`2. 仅开启密码登录（关闭密钥）`、`3. 同时开启密码 + 密钥登录`、`0. 返回上一级`，提示：`请输入选项 [0-3]: `（`0` 或 EOF 返回；其他值报无效输入）。
@@ -177,7 +177,7 @@
   - 选 `1` / `2` 第二阶段（`y|Y`）：按目标值执行 `set_ssh_auth_options`（及按需 `set_ssh_root_login`）→ `sshd -t` → `reload_or_restart_ssh_service`；非 `y|Y` 或失败/中断则完整还原配置并重载。
 - **执行结果反馈**：第一阶段成功打印双开测试醒目提示；完成时打印 `设置成功！当前最终生效状态：` 或 `SSH 登录认证方式修改完成！当前最终生效状态：` 及 `sshd -T` 三项状态；取消时打印 `已取消操作并完全回退。` 及状态；结束后 `按回车键继续...` 返回 `2. 配置类 菜单`。
 
-#### 节点 `2 -> 4`：`4. 一键设定定时重启（每日/每周/每月）`（`config_scheduled_reboot`）
+#### 节点 `2 -> 4`：`4. 设定定时重启`（`config_scheduled_reboot`）
 - **前置校验与用户交互**：
   1. 校验 root 权限与 `/etc/crontab` 文件是否存在。
   2. 显示内部操作菜单：`1. 设置定时重启（每日 / 每周 / 每月）`、`2. 查看当前定时重启任务`、`3. 清除定时重启任务`、`0. 返回上一级`，提示：`请输入选项 [0-3]: `。
@@ -193,7 +193,7 @@
   - 选 `3`：`grep -vF "# debian12menu-auto-reboot" /etc/crontab` 过滤写回 `/etc/crontab`。
 - **执行结果反馈**：设置成功打印 `已设置 <周期> <HH:MM>（<时区说明>）自动重启（旧标记任务已自动清理）。` 及完整 `写入规则：...`；查看/清除分别打印任务行、未设置提示或清除成功提示；结束后 `按回车键继续...` 返回 `2. 配置类 菜单`。
 
-#### 节点 `2 -> 5`：`5. 一键修改系统时区（Asia/Shanghai CST, +8）`（`config_set_timezone`）
+#### 节点 `2 -> 5`：`5. 修改系统时区（CST, +8）`（`config_set_timezone`）
 - **前置校验与用户交互**：校验 root 权限；无交互输入。优先调用 `get_current_timezone` 读取 `/etc/localtime` 实际指向（无软链时回退 `timedatectl show -p Timezone --value` 仅作展示）；若 `/etc/localtime` 已指向 `Asia/Shanghai` 且 `/etc/timezone` 无冲突，直接提示跳过返回 `0`。
 - **核心执行动作/命令原文**：
   - 若 `/usr/share/zoneinfo/Asia/Shanghai` 缺失：`apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y tzdata`（并再次断言文件存在）。

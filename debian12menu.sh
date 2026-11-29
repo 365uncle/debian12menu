@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.2.9"
+SCRIPT_VERSION="1.2.10"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -136,7 +136,7 @@ run_remote_script() {
             return 1
         fi
     else
-        echo -e "${RED}${label}：缺少依赖命令 curl / wget，请先执行 [2.1 一键安装常用依赖]。${PLAIN}"
+        echo -e "${RED}${label}：缺少依赖命令 curl / wget，请先执行 [2.1 安装常用依赖]。${PLAIN}"
         rm -f "$tmp"
         return 1
     fi
@@ -780,7 +780,7 @@ check_beijing_speed() {
 # 2. 配置类 - 功能实现
 # ==============================================================================
 
-# 2.1 一键安装常用依赖
+# 2.1 安装常用依赖
 config_install_deps() {
     require_root || return 1
 
@@ -850,7 +850,7 @@ config_install_deps() {
     done
 }
 
-# 2.2 一键修改 SSH 端口（两阶段双保险防锁死）
+# 2.2 修改 SSH 端口（两阶段双保险防锁死）
 config_change_ssh_port() {
     require_root || return 1
 
@@ -991,7 +991,7 @@ config_change_ssh_port() {
     esac
 }
 
-# 2.3 一键切换 SSH 密码/密钥登录（两阶段双保险防锁死）
+# 2.3 修改 SSH 登陆方式（密码/密钥）（两阶段双保险防锁死）
 config_toggle_ssh_auth() {
     require_root || return 1
 
@@ -1174,7 +1174,7 @@ config_toggle_ssh_auth() {
     esac
 }
 
-# 2.4 一键设定定时重启
+# 2.4 设定定时重启
 config_scheduled_reboot() {
     require_root || return 1
 
@@ -1331,7 +1331,7 @@ config_scheduled_reboot() {
     esac
 }
 
-# 2.5 一键修改系统时区（Asia/Shanghai CST, +8）
+# 2.5 修改系统时区（CST, +8）
 # 注：2.4 config_scheduled_reboot 也会在需要校准北京时间时联动调用本函数
 config_set_timezone() {
     require_root || return 1
@@ -2050,11 +2050,11 @@ menu_config() {
         echo -e "${CYAN}========================================${PLAIN}"
         echo -e "${CYAN}           2. 配置类 菜单               ${PLAIN}"
         echo -e "${CYAN}========================================${PLAIN}"
-        echo "  1. 一键安装常用依赖"
-        echo "  2. 一键修改 SSH 端口"
-        echo "  3. 一键切换 SSH 密码/密钥登录"
-        echo "  4. 一键设定定时重启（每日/每周/每月）"
-        echo "  5. 一键修改系统时区（Asia/Shanghai CST, +8）"
+        echo "  1. 安装常用依赖"
+        echo "  2. 修改 SSH 端口"
+        echo "  3. 修改 SSH 登陆方式（密码/密钥）"
+        echo "  4. 设定定时重启"
+        echo "  5. 修改系统时区（CST, +8）"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
         echo -e "${CYAN}========================================${PLAIN}"
@@ -2063,23 +2063,23 @@ menu_config() {
 
         case "$choice" in
             1)
-                run_or_preview "2.1 一键安装常用依赖" config_install_deps
+                run_or_preview "2.1 安装常用依赖" config_install_deps
                 pause_and_continue
                 ;;
             2)
-                run_or_preview "2.2 一键修改 SSH 端口" config_change_ssh_port
+                run_or_preview "2.2 修改 SSH 端口" config_change_ssh_port
                 pause_and_continue
                 ;;
             3)
-                run_or_preview "2.3 一键切换 SSH 密码/密钥登录" config_toggle_ssh_auth
+                run_or_preview "2.3 修改 SSH 登陆方式（密码/密钥）" config_toggle_ssh_auth
                 pause_and_continue
                 ;;
             4)
-                run_or_preview "2.4 一键设定定时重启（每日/每周/每月）" config_scheduled_reboot
+                run_or_preview "2.4 设定定时重启" config_scheduled_reboot
                 pause_and_continue
                 ;;
             5)
-                run_or_preview "2.5 一键修改系统时区（Asia/Shanghai CST, +8）" config_set_timezone
+                run_or_preview "2.5 修改系统时区（CST, +8）" config_set_timezone
                 pause_and_continue
                 ;;
             0)
