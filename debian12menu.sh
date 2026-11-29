@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.2.6"
+SCRIPT_VERSION="1.2.7"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -183,6 +183,22 @@ is_valid_ipv4_cidr() {
 # 严格判定软件包是否处于已安装状态（排除 deinstall ok config-files 等残留记录）
 is_pkg_installed() {
     [[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" == "install ok installed" ]]
+}
+
+# 读取 glibc 实际生效的系统时区（优先 /etc/localtime 软链，兼容 posix/ 与 right/ 子目录）
+get_current_timezone() {
+    local localtime_real=""
+    if [[ -e /etc/localtime ]]; then
+        localtime_real="$(readlink -f /etc/localtime 2>/dev/null || true)"
+        if [[ "$localtime_real" == */zoneinfo/* ]]; then
+            local tz="${localtime_real#*/zoneinfo/}"
+            tz="${tz#posix/}"
+            tz="${tz#right/}"
+            echo "$tz"
+            return 0
+        fi
+    fi
+    return 1
 }
 
 # 确保 /etc/nftables.conf 存在、包含 shebang 与 /etc/nftables.d/*.nft 引入，并启用 nftables 开机自启
@@ -1167,8 +1183,8 @@ config_scheduled_reboot() {
         return 1
     fi
 
-    echo -e "${CYAN}[2.4] 定时重启管理：${PLAIN}"
-    echo "  1. 设置每日定时重启"
+    echo -e "${CYAN}[2.4] 定时重启管理（默认以北京时间为准）：${PLAIN}"
+    echo "  1. 设置定时重启（每日 / 每周 / 每月）"
     echo "  2. 查看当前定时重启任务"
     echo "  3. 清除定时重启任务"
     echo "  0. 返回上一级"
@@ -1177,21 +1193,101 @@ config_scheduled_reboot() {
 
     case "$cron_choice" in
         1)
+            echo ""
+            echo -e "${CYAN}请选择定时重启周期：${PLAIN}"
+            echo "  1. 每日定时重启"
+            echo "  2. 每周定时重启"
+            echo "  3. 每月定时重启"
+            echo "  0. 取消返回"
+            local freq_choice=""
+            read_menu_choice "请输入周期选项 [0-3]: " freq_choice || return 0
+
+            local cron_dom="*"
+            local cron_dow="*"
+            local desc_prefix=""
+
+            case "$freq_choice" in
+                1)
+                    desc_prefix="每日"
+                    ;;
+                2)
+                    echo "请选择每周几重启：1=周一, 2=周二, 3=周三, 4=周四, 5=周五, 6=周六, 7(或0)=周日"
+                    local dow_input=""
+                    read_menu_choice "请输入星期 [0-7]: " dow_input || return 0
+                    if [[ ! "$dow_input" =~ ^[0-7]$ ]]; then
+                        echo -e "${RED}输入无效：请输入 0-7 之间的数字（0 或 7 均表示周日）。${PLAIN}"
+                        return 1
+                    fi
+                    local dow_norm="$dow_input"
+                    [[ "$dow_norm" == "7" ]] && dow_norm="0"
+                    cron_dow="$dow_norm"
+                    local -a dow_names=("周日" "周一" "周二" "周三" "周四" "周五" "周六")
+                    desc_prefix="每${dow_names[$dow_norm]}"
+                    ;;
+                3)
+                    local dom_input=""
+                    read_menu_choice "请输入每月几号重启 [1-31]: " dom_input || return 0
+                    if [[ ! "$dom_input" =~ ^[1-9][0-9]*$ ]] || (( dom_input < 1 || dom_input > 31 )); then
+                        echo -e "${RED}输入无效：日期必须为 1~31 之间的纯数字。${PLAIN}"
+                        return 1
+                    fi
+                    if (( dom_input >= 29 )); then
+                        echo -e "${YELLOW}提示：您选择了每月 ${dom_input} 号，在没有该日期的月份（如 2 月或小月）将自动跳过。${PLAIN}"
+                    fi
+                    cron_dom="$dom_input"
+                    desc_prefix="每月 ${dom_input} 号"
+                    ;;
+                0)
+                    echo -e "${YELLOW}已取消设置定时重启。${PLAIN}"
+                    return 0
+                    ;;
+                *)
+                    echo -e "${RED}无效输入，操作已取消。${PLAIN}"
+                    return 1
+                    ;;
+            esac
+
             local reboot_time=""
-            read_menu_choice "请输入每日定时重启时间（HH:MM，例如 04:30）: " reboot_time || return 0
+            read_menu_choice "请输入北京时间重启时刻（HH:MM，例如 04:30）: " reboot_time || return 0
             if [[ ! "$reboot_time" =~ ^([01]?[0-9]|2[0-3]):([0-5][0-9])$ ]]; then
                 echo -e "${RED}时间格式无效，请输入正确的 24 小时制 HH:MM 格式（00:00 ~ 23:59）。${PLAIN}"
                 return 1
             fi
 
-            local hour minute tmp_cron reboot_bin
+            local hour minute tmp_cron reboot_bin cron_line
             hour=$((10#${BASH_REMATCH[1]}))
             minute=$((10#${BASH_REMATCH[2]}))
+
+            # 所有参数校验通过后，写入 crontab 前再检查系统时区（避免中途取消或输入错误产生时区副作用）
+            # 说明：此处联动调用 2.5 config_set_timezone 同步系统时区
+            local cur_tz="" tz_label="北京时间"
+            cur_tz="$(get_current_timezone || true)"
+            if [[ "$cur_tz" != "Asia/Shanghai" ]]; then
+                echo ""
+                echo -e "${YELLOW}提示：检测到当前系统时区为 '${cur_tz:-未知}'（非北京时间）。${PLAIN}"
+                echo -e "${YELLOW}定时重启默认以北京时间为准；切换系统时区为 Asia/Shanghai 并重启 cron 可能会影响系统日志与其他定时任务的时间基准。${PLAIN}"
+                local tz_confirm=""
+                read_menu_choice "是否立即将系统时区切换为北京时间 (Asia/Shanghai)？默认回车切换，输入 n 保留当前时区 [Y/n]: " tz_confirm || tz_confirm="y"
+                case "${tz_confirm,,}" in
+                    ""|y|yes)
+                        if ! config_set_timezone; then
+                            echo -e "${RED}系统时区切换为北京时间失败，已中止设置定时重启。${PLAIN}"
+                            return 1
+                        fi
+                        ;;
+                    *)
+                        tz_label="当前系统时区(${cur_tz:-未知})"
+                        echo -e "${YELLOW}已保留当前系统时区，定时重启将按 ${tz_label} 执行。${PLAIN}"
+                        ;;
+                esac
+            fi
+
             reboot_bin="$(command -v reboot 2>/dev/null || echo /usr/sbin/reboot)"
+            cron_line="$(printf "%d %d %s * %s root %s %s" "$minute" "$hour" "$cron_dom" "$cron_dow" "$reboot_bin" "$REBOOT_CRON_TAG")"
 
             tmp_cron="$(mktemp)" || return 1
             grep -vF "$REBOOT_CRON_TAG" /etc/crontab > "$tmp_cron" || true
-            printf "%d %d * * * root %s %s\n" "$minute" "$hour" "$reboot_bin" "$REBOOT_CRON_TAG" >> "$tmp_cron"
+            printf "%s\n" "$cron_line" >> "$tmp_cron"
             cat "$tmp_cron" > /etc/crontab
             rm -f "$tmp_cron"
 
@@ -1200,13 +1296,14 @@ config_scheduled_reboot() {
                     || echo -e "${YELLOW}警告：cron 服务启用或启动失败，定时重启可能不生效，请手动执行 systemctl status cron 检查。${PLAIN}"
             fi
 
-            printf "${GREEN}已设置每日 %02d:%02d 自动重启（已写入 /etc/crontab，旧标记任务已自动清理）。${PLAIN}\n" "$hour" "$minute"
+            printf "${GREEN}已设置 %s %02d:%02d（%s）自动重启（旧标记任务已自动清理）。${PLAIN}\n" "$desc_prefix" "$hour" "$minute" "$tz_label"
+            echo -e "${CYAN}写入规则：${cron_line}${PLAIN}"
             ;;
         2)
             local existing
             existing="$(grep -F "$REBOOT_CRON_TAG" /etc/crontab 2>/dev/null || true)"
             if [[ -n "$existing" ]]; then
-                echo -e "${GREEN}当前定时重启任务：${PLAIN}"
+                echo -e "${GREEN}当前定时重启任务（当前系统时间：$(date '+%Y-%m-%d %H:%M:%S %Z %z')）：${PLAIN}"
                 echo "  $existing"
             else
                 echo -e "${YELLOW}当前未设置定时重启任务。${PLAIN}"
@@ -1235,21 +1332,14 @@ config_scheduled_reboot() {
 }
 
 # 2.5 一键修改系统时区（北京时间）
+# 注：2.4 config_scheduled_reboot 也会在需要校准北京时间时联动调用本函数
 config_set_timezone() {
     require_root || return 1
 
     local target_tz="Asia/Shanghai"
     local zone_file="/usr/share/zoneinfo/${target_tz}"
-    local localtime_real=""
     local cur_tz=""
-
-    # 优先以 glibc 实际读取的 /etc/localtime 软链作为真实时区来源（仅含 /zoneinfo/ 时采信）
-    if [[ -e /etc/localtime ]]; then
-        localtime_real="$(readlink -f /etc/localtime 2>/dev/null || true)"
-        if [[ "$localtime_real" == */zoneinfo/* ]]; then
-            cur_tz="${localtime_real#*/zoneinfo/}"
-        fi
-    fi
+    cur_tz="$(get_current_timezone || true)"
 
     # 若 /etc/localtime 为普通拷贝文件无法解析，再回退 timedatectl 仅用于展示
     local display_tz="$cur_tz"
@@ -1963,7 +2053,7 @@ menu_config() {
         echo "  1. [2.1] 一键安装常用依赖"
         echo "  2. [2.2] 一键修改 SSH 端口"
         echo "  3. [2.3] 一键切换 SSH 密码/密钥登录"
-        echo "  4. [2.4] 一键设定定时重启"
+        echo "  4. [2.4] 一键设定定时重启（每日/每周/每月）"
         echo "  5. [2.5] 一键修改系统时区（北京时间）"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
@@ -1985,7 +2075,7 @@ menu_config() {
                 pause_and_continue
                 ;;
             4|2.4)
-                run_or_preview "2.4 一键设定定时重启" config_scheduled_reboot
+                run_or_preview "2.4 一键设定定时重启（每日/每周/每月）" config_scheduled_reboot
                 pause_and_continue
                 ;;
             5|2.5)

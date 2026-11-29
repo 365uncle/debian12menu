@@ -47,7 +47,7 @@ debian12
   - 权限与远程执行：`require_root`、`run_remote_script`（`mktemp` + `curl -fsSL`/`wget` + 非空与 `bash -n` 校验 + 独立子 Shell 透传参数 + 自动清理）
   - SSH 双保险：`backup_ssh_configs`、`restore_ssh_configs`、`reload_or_restart_ssh_service`、`ssh_trap_rollback`、`insert_sshd_global_lines`、`set_ssh_ports`、`set_ssh_auth_options`、`set_ssh_root_login`、`detect_ssh_authorized_keys`
   - 防火墙与 WireGuard 辅助：`ensure_nftables_main_conf`、`wg_install_pkg`、`wg_generate_keypair`、`wg_configure_wg0`、`wg_manage_service`
-  - 网络校验：`is_valid_ipv4`、`is_valid_ipv4_cidr`
+  - 网络与系统校验：`is_valid_ipv4`、`is_valid_ipv4_cidr`、`is_pkg_installed`、`get_current_timezone`
 
 ### 2.2 快捷指令安装与自更新机制
 - **目标路径**：`/usr/local/bin/debian12`（统一 `install -m 755` 赋权）。
@@ -83,7 +83,7 @@ debian12
 | 2.1 | 一键安装常用依赖 | `config_install_deps` | ✅ 已完成 |
 | 2.2 | 一键修改 SSH 端口（两阶段双保险防锁死） | `config_change_ssh_port` | ✅ 已完成 |
 | 2.3 | 一键切换 SSH 密码/密钥登录（两阶段双保险防锁死） | `config_toggle_ssh_auth` | ✅ 已完成 |
-| 2.4 | 一键设定定时重启 | `config_scheduled_reboot` | ✅ 已完成 |
+| 2.4 | 一键设定定时重启（每日 / 每周 / 每月，默认北京时间） | `config_scheduled_reboot` | ✅ 已完成 |
 | 2.5 | 一键修改系统时区（北京时间） | `config_set_timezone` | ✅ 已完成 |
 
 ### 3. 系统类 (`menu_system`)
@@ -107,6 +107,8 @@ debian12
 
 ## 4. 迭代记录
 
+- **v1.2.7** (`2026-11-29`)
+  - 升级 `2.4 一键设定定时重启`（`config_scheduled_reboot`）：支持自由选择 **每日 / 每周（周一~周日）/ 每月（1~31号）** 重启周期；所有参数校验通过后再通过共享函数 `get_current_timezone` 检测时区，非北京时间时明确告知影响并默认 `[Y/n]` 联动 `2.5` 校准为 `Asia/Shanghai` 与重启 `cron`，避免中途取消产生副作用。
 - **v1.2.6** (`2026-11-29`)
   - 优化 `2.3` 公钥预检交互确认（`detect_ssh_authorized_keys`）：强制继续与非核心用户确认改为不区分大小写，统一兼容 `y` / `Y` / `yes` / `YES`，消除仅认全大写 `YES` 导致的误取消。
 - **v1.2.5** (`2026-11-29`)
