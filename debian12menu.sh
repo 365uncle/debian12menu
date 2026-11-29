@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.2.7"
+SCRIPT_VERSION="1.2.8"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -2002,11 +2002,11 @@ menu_check() {
         echo -e "${CYAN}========================================${PLAIN}"
         echo -e "${CYAN}           1. 检测类 菜单               ${PLAIN}"
         echo -e "${CYAN}========================================${PLAIN}"
-        echo "  1. [1.1] IP 质量体检"
-        echo "  2. [1.2] 融合怪测试"
-        echo "  3. [1.3] NQ 测试"
-        echo "  4. [1.4] TQ 测试"
-        echo "  5. [1.5] 北京地区测速"
+        echo "  1. IP 质量体检"
+        echo "  2. 融合怪测试"
+        echo "  3. NQ 测试"
+        echo "  4. TQ 测试"
+        echo "  5. 北京地区测速"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
         echo -e "${CYAN}========================================${PLAIN}"
@@ -2014,22 +2014,22 @@ menu_check() {
         read_menu_choice "请输入选项 [0-5]: " choice || return 0
 
         case "$choice" in
-            1|1.1)
+            1)
                 check_ip_quality
                 ;;
-            2|1.2)
+            2)
                 run_or_preview "1.2 融合怪测试" check_ecs
                 pause_and_continue
                 ;;
-            3|1.3)
+            3)
                 run_or_preview "1.3 NQ 测试" check_nq
                 pause_and_continue
                 ;;
-            4|1.4)
+            4)
                 run_or_preview "1.4 TQ 测试" check_tq
                 pause_and_continue
                 ;;
-            5|1.5)
+            5)
                 run_or_preview "1.5 北京地区测速" check_beijing_speed
                 pause_and_continue
                 ;;
@@ -2050,11 +2050,11 @@ menu_config() {
         echo -e "${CYAN}========================================${PLAIN}"
         echo -e "${CYAN}           2. 配置类 菜单               ${PLAIN}"
         echo -e "${CYAN}========================================${PLAIN}"
-        echo "  1. [2.1] 一键安装常用依赖"
-        echo "  2. [2.2] 一键修改 SSH 端口"
-        echo "  3. [2.3] 一键切换 SSH 密码/密钥登录"
-        echo "  4. [2.4] 一键设定定时重启（每日/每周/每月）"
-        echo "  5. [2.5] 一键修改系统时区（北京时间）"
+        echo "  1. 一键安装常用依赖"
+        echo "  2. 一键修改 SSH 端口"
+        echo "  3. 一键切换 SSH 密码/密钥登录"
+        echo "  4. 一键设定定时重启（每日/每周/每月）"
+        echo "  5. 一键修改系统时区（北京时间）"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
         echo -e "${CYAN}========================================${PLAIN}"
@@ -2062,23 +2062,23 @@ menu_config() {
         read_menu_choice "请输入选项 [0-5]: " choice || return 0
 
         case "$choice" in
-            1|2.1)
+            1)
                 run_or_preview "2.1 一键安装常用依赖" config_install_deps
                 pause_and_continue
                 ;;
-            2|2.2)
+            2)
                 run_or_preview "2.2 一键修改 SSH 端口" config_change_ssh_port
                 pause_and_continue
                 ;;
-            3|2.3)
+            3)
                 run_or_preview "2.3 一键切换 SSH 密码/密钥登录" config_toggle_ssh_auth
                 pause_and_continue
                 ;;
-            4|2.4)
+            4)
                 run_or_preview "2.4 一键设定定时重启（每日/每周/每月）" config_scheduled_reboot
                 pause_and_continue
                 ;;
-            5|2.5)
+            5)
                 run_or_preview "2.5 一键修改系统时区（北京时间）" config_set_timezone
                 pause_and_continue
                 ;;
@@ -2099,8 +2099,8 @@ menu_system() {
         echo -e "${CYAN}========================================${PLAIN}"
         echo -e "${CYAN}           3. 系统类 菜单               ${PLAIN}"
         echo -e "${CYAN}========================================${PLAIN}"
-        echo "  1. [3.1] Debian 漏洞修补与系统升级"
-        echo "  2. [3.2] 安装并配置 nftables 端口转发"
+        echo "  1. Debian 漏洞修补与系统升级"
+        echo "  2. 安装并配置 nftables 端口转发"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
         echo -e "${CYAN}========================================${PLAIN}"
@@ -2108,11 +2108,11 @@ menu_system() {
         read_menu_choice "请输入选项 [0-2]: " choice || return 0
 
         case "$choice" in
-            1|3.1)
+            1)
                 run_or_preview "3.1 Debian 漏洞修补与系统升级" system_patch_and_upgrade
                 pause_and_continue
                 ;;
-            2|3.2)
+            2)
                 run_or_preview "3.2 安装并配置 nftables 端口转发" system_nftables_forward
                 pause_and_continue
                 ;;
@@ -2133,13 +2133,13 @@ menu_software() {
         echo -e "${CYAN}========================================${PLAIN}"
         echo -e "${CYAN}         4. 常用软件类 菜单             ${PLAIN}"
         echo -e "${CYAN}========================================${PLAIN}"
-        echo "  1. [4.1] Realm 转发"
-        echo "  2. [4.2] Sing-box"
-        echo "  3. [4.3] 3x-ui 安装"
-        echo "  4. [4.4] 3x-ui 修改监听 IP"
-        echo "  5. [4.5] IP 净化 - 中枢"
-        echo "  6. [4.6] IP 净化 - 节点"
-        echo "  7. [4.7] WireGuard 隧道"
+        echo "  1. Realm 转发"
+        echo "  2. Sing-box"
+        echo "  3. 3x-ui 安装"
+        echo "  4. 3x-ui 修改监听 IP"
+        echo "  5. IP 净化 - 中枢"
+        echo "  6. IP 净化 - 节点"
+        echo "  7. WireGuard 隧道"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
         echo -e "${CYAN}========================================${PLAIN}"
@@ -2147,31 +2147,31 @@ menu_software() {
         read_menu_choice "请输入选项 [0-7]: " choice || return 0
 
         case "$choice" in
-            1|4.1)
+            1)
                 run_or_preview "4.1 Realm 转发" software_realm
                 pause_and_continue
                 ;;
-            2|4.2)
+            2)
                 run_or_preview "4.2 Sing-box" software_singbox
                 pause_and_continue
                 ;;
-            3|4.3)
+            3)
                 run_or_preview "4.3 3x-ui 安装 (v3.10.2)" software_3xui_install
                 pause_and_continue
                 ;;
-            4|4.4)
+            4)
                 run_or_preview "4.4 3x-ui 修改监听 IP" software_3xui_listen_ip
                 pause_and_continue
                 ;;
-            5|4.5)
+            5)
                 run_or_preview "4.5 IP 净化 - 中枢" software_ip_purify_hub
                 pause_and_continue
                 ;;
-            6|4.6)
+            6)
                 run_or_preview "4.6 IP 净化 - 节点" software_ip_purify_node
                 pause_and_continue
                 ;;
-            7|4.7)
+            7)
                 software_wireguard
                 ;;
             0)
