@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.2.3"
+SCRIPT_VERSION="1.2.4"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -1084,6 +1084,88 @@ config_scheduled_reboot() {
     esac
 }
 
+# 2.5 一键修改系统时区（北京时间）
+config_set_timezone() {
+    require_root || return 1
+
+    local target_tz="Asia/Shanghai"
+    local zone_file="/usr/share/zoneinfo/${target_tz}"
+    local localtime_real=""
+    local cur_tz=""
+
+    # 优先以 glibc 实际读取的 /etc/localtime 软链作为真实时区来源（仅含 /zoneinfo/ 时采信）
+    if [[ -e /etc/localtime ]]; then
+        localtime_real="$(readlink -f /etc/localtime 2>/dev/null || true)"
+        if [[ "$localtime_real" == */zoneinfo/* ]]; then
+            cur_tz="${localtime_real#*/zoneinfo/}"
+        fi
+    fi
+
+    # 若 /etc/localtime 为普通拷贝文件无法解析，再回退 timedatectl 仅用于展示
+    local display_tz="$cur_tz"
+    if [[ -z "$display_tz" ]] && command -v timedatectl >/dev/null 2>&1; then
+        display_tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+    fi
+
+    echo -e "${CYAN}[2.5] 当前系统时区：${GREEN}${display_tz:-未知}${PLAIN}"
+    echo -e "${CYAN}当前系统时间：$(date '+%Y-%m-%d %H:%M:%S %Z (%z)')${PLAIN}"
+
+    # 仅当 /etc/localtime 真实指向 Asia/Shanghai 且 /etc/timezone 无冲突时才直接跳过
+    local etc_tz=""
+    [[ -f /etc/timezone ]] && etc_tz="$(tr -d '[:space:]' < /etc/timezone 2>/dev/null || true)"
+    if [[ "$cur_tz" == "$target_tz" && ( -z "$etc_tz" || "$etc_tz" == "$target_tz" ) ]]; then
+        echo -e "${GREEN}当前系统时区已是北京时间 (${target_tz})，无需修改。${PLAIN}"
+        return 0
+    fi
+
+    # 极简镜像若缺少时区文件，自动安装或重装 tzdata（兼容“包已装但文件被删”场景）并复验
+    if [[ ! -f "$zone_file" ]]; then
+        echo -e "${YELLOW}未检测到 ${zone_file}，正在安装/修复 tzdata...${PLAIN}"
+        if ! apt-get update || ! DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y tzdata; then
+            echo -e "${RED}tzdata 安装或修复失败，无法修改时区。${PLAIN}"
+            return 1
+        fi
+    fi
+    if [[ ! -f "$zone_file" ]]; then
+        echo -e "${RED}错误：时区文件 ${zone_file} 仍然缺失，已中止修改。${PLAIN}"
+        return 1
+    fi
+
+    echo -e "${CYAN}正在将系统时区修改为北京时间 (${target_tz})...${PLAIN}"
+    if ! (command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone "$target_tz" 2>/dev/null); then
+        # 无 systemd 容器环境显式分步兜底，避免 && 链半应用误报
+        if ! ln -snf "$zone_file" /etc/localtime; then
+            echo -e "${RED}创建 /etc/localtime 软链失败，请检查系统权限或文件系统状态。${PLAIN}"
+            return 1
+        fi
+        if ! echo "$target_tz" > /etc/timezone 2>/dev/null; then
+            echo -e "${YELLOW}警告：写入 /etc/timezone 失败，但 /etc/localtime 已更新。${PLAIN}"
+        fi
+    fi
+
+    # 设置完成后复验 /etc/localtime 实际指向，防止悬空软链或静默未生效
+    if [[ "$(readlink -f /etc/localtime 2>/dev/null || true)" != "$zone_file" ]]; then
+        echo -e "${RED}时区复验失败：/etc/localtime 未正确指向 ${zone_file}。${PLAIN}"
+        return 1
+    fi
+
+    # 若 cron 正在运行，重启以刷新其缓存的时区（确保 2.4 定时重启按北京时间触发）
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet cron 2>/dev/null; then
+        if systemctl restart cron 2>/dev/null; then
+            echo -e "${GREEN}已联动重启 cron 服务，定时任务将立即按北京时间生效。${PLAIN}"
+        else
+            echo -e "${YELLOW}警告：联动重启 cron 服务失败，请稍后手动执行 systemctl restart cron。${PLAIN}"
+        fi
+    fi
+
+    echo ""
+    echo -e "${GREEN}系统时区已成功修改为北京时间 (${target_tz})！${PLAIN}"
+    echo -e "${GREEN}当前最新时间：$(date '+%Y-%m-%d %H:%M:%S %Z (%z)')${PLAIN}"
+    if command -v timedatectl >/dev/null 2>&1; then
+        LC_ALL=C timedatectl status 2>/dev/null | grep -iE 'Local time|Time zone' || true
+    fi
+}
+
 # ==============================================================================
 # 3. 系统类 - 功能实现
 # ==============================================================================
@@ -1732,11 +1814,12 @@ menu_config() {
         echo "  2. [2.2] 一键修改 SSH 端口"
         echo "  3. [2.3] 一键切换 SSH 密码/密钥登录"
         echo "  4. [2.4] 一键设定定时重启"
+        echo "  5. [2.5] 一键修改系统时区（北京时间）"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
         echo -e "${CYAN}========================================${PLAIN}"
         local choice=""
-        read_menu_choice "请输入选项 [0-4]: " choice || return 0
+        read_menu_choice "请输入选项 [0-5]: " choice || return 0
 
         case "$choice" in
             1|2.1)
@@ -1755,11 +1838,15 @@ menu_config() {
                 run_or_preview "2.4 一键设定定时重启" config_scheduled_reboot
                 pause_and_continue
                 ;;
+            5|2.5)
+                run_or_preview "2.5 一键修改系统时区（北京时间）" config_set_timezone
+                pause_and_continue
+                ;;
             0)
                 return 0
                 ;;
             *)
-                echo -e "${RED}无效输入，请输入 0-4 之间的数字。${PLAIN}"
+                echo -e "${RED}无效输入，请输入 0-5 之间的数字。${PLAIN}"
                 ;;
         esac
     done

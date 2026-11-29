@@ -84,6 +84,7 @@ debian12
 | 2.2 | 一键修改 SSH 端口（两阶段双保险防锁死） | `config_change_ssh_port` | ✅ 已完成 |
 | 2.3 | 一键切换 SSH 密码/密钥登录（两阶段双保险防锁死） | `config_toggle_ssh_auth` | ✅ 已完成 |
 | 2.4 | 一键设定定时重启 | `config_scheduled_reboot` | ✅ 已完成 |
+| 2.5 | 一键修改系统时区（北京时间） | `config_set_timezone` | ✅ 已完成 |
 
 ### 3. 系统类 (`menu_system`)
 | 编号 | 功能名称 | 函数名 | 状态 |
@@ -106,6 +107,8 @@ debian12
 
 ## 4. 迭代记录
 
+- **v1.2.4** (`2026-11-29`)
+  - 在【2. 配置类】新增 `2.5 一键修改系统时区（北京时间）`（`config_set_timezone`）：以 `/etc/localtime` 为真实时区判定首选，优先使用 `timedatectl set-timezone Asia/Shanghai`（无 systemd 容器分步兜底并统一复验 `/etc/localtime`），缺时区文件时自动 `--reinstall` 补装 `tzdata` 并断言存在，修改后联动重启运行中的 `cron` 服务且使用 `LC_ALL=C` 稳定展示状态。
 - **v1.2.3** (`2026-11-29`)
   - 落地第三轮复核全部修复项（`R01 ~ R05`）：
     - 新增 `is_pkg_installed`（`dpkg-query -W -f='${Status}'` 严格校验 `install ok installed`），替代 `dpkg -s` 避免已卸载保留配置态误判，并对 `curl`/`wget`/`bash` 增加 `command -v` 二进制双保险校验；将 `ca-certificates` 保留回常用依赖列表（共 12 项），保障极简镜像下 HTTPS 证书可用。
