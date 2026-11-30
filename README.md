@@ -30,7 +30,7 @@ debian12
 | :--- | :--- |
 | [debian12menu.sh](./debian12menu.sh) | 主脚本文件，包含多级交互菜单、快捷指令自动注册/自更新及全部 4 大类运维功能 |
 | [README.md](./README.md) | 项目架构说明、菜单结构清单与开发进度追踪文档 |
-| [LOGIC_TREE.md](./LOGIC_TREE.md) | 脚本菜单层级、上下级跳转与全部 24 个最终功能节点交互逻辑关系文档 |
+| [LOGIC_TREE.md](./LOGIC_TREE.md) | 脚本菜单层级、上下级跳转与全部 26 个最终功能节点（25 个业务节点 + 1 个自更新）交互逻辑关系文档 |
 | [.editorconfig](./.editorconfig) | 统一编辑器编码（UTF-8）与换行符（Unix LF）规范 |
 | [.gitattributes](./.gitattributes) | 强制 Git 仓库中的 `.sh` / `.md` 文件以 Unix LF 检出与提交 |
 | [.gitignore](./.gitignore) | 忽略本地审查记录与系统临时文件 |
@@ -47,7 +47,7 @@ debian12
   - 输入与调度：`read_menu_choice`（自动剔除 `\r` 与空白并安全处理 EOF）、`pause_and_continue`、`init_runtime_mode`、`run_or_preview`、`show_help`
   - 权限与远程执行：`require_root`、`run_remote_script`（`mktemp` + `curl -fsSL`/`wget` + 非空与 `bash -n` 校验 + 独立子 Shell 透传参数 + 自动清理）
   - SSH 双保险：`backup_ssh_configs`、`restore_ssh_configs`、`reload_or_restart_ssh_service`、`ssh_trap_rollback`、`insert_sshd_global_lines`、`set_ssh_ports`、`set_ssh_auth_options`、`set_ssh_root_login`、`detect_ssh_authorized_keys`
-  - 防火墙与 WireGuard 辅助：`ensure_nftables_main_conf`、`wg_install_pkg`、`wg_generate_keypair`、`wg_configure_wg0`、`wg_manage_service`
+  - 防火墙与 WireGuard 辅助：`ensure_nftables_main_conf`、`emit_wg_nat_comment_block`、`wg_install_pkg`、`wg_generate_keypair`、`wg_configure_wg0`、`wg_manage_service`、`wg_view_config`、`wg_configure_nat`
   - 网络与系统校验：`is_valid_ipv4`、`is_valid_ipv4_cidr`、`is_pkg_installed`、`get_current_timezone`
 
 ### 2.2 快捷指令安装与自更新机制
@@ -108,6 +108,12 @@ debian12
 
 ## 4. 迭代记录
 
+- **v1.3.0** (`2026-11-30`)
+  - 重构 `4.7 WireGuard 隧道配置助手`：
+    - 优化末节与中心节点交互提示词，并在 `AllowedIPs` 后新增对端描述 `PEER_DESC` 输入（留空默认 `对端节点`）。
+    - 中心节点配置解耦 NAT 询问，默认纯内网隧道；新增子菜单第 `5` 项 `查看 WG配置(nano /etc/wireguard/wg0.conf)`（`wg_view_config`）与第 `6` 项 `为中心节点配置 nftables NAT 伪装`（`wg_configure_nat`）。
+    - 规范 `/etc/wireguard/wg0.conf` 结构化注释格式，初始化默认写入 `#---未配置 nftables NAT 伪装---`，通过第 `6` 项开启 NAT 后自动替换为 `#---已配置nftables NAT 伪装，末节节点可通过本机访问公网---` 并逐行注释追加实际 nftables 规则。
+    - 同步更新 `LOGIC_TREE.md` 与 `README.md`。
 - **v1.2.10** (`2026-11-29`)
   - 精简【2. 配置类】全部 5 项菜单与标题文案（同步更新 `debian12menu.sh`、`LOGIC_TREE.md`、`README.md`）：`安装常用依赖`、`修改 SSH 端口`、`修改 SSH 登陆方式（密码/密钥）`、`设定定时重启`、`修改系统时区（CST, +8）`。
 - **v1.2.9** (`2026-11-29`)

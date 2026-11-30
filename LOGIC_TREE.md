@@ -1,6 +1,6 @@
 # 《脚本菜单层级与交互逻辑关系文档》
 
-> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.2.10"`，共 2,249 行）
+> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.3.0"`）
 > **快捷指令目标路径**：`SHORTCUT_PATH="/usr/local/bin/debian12"`
 > **远程仓库地址**：`REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"`
 > **文档原则**：100% 忠于源码原文，所有菜单项名称、编号、交互提示词、分支逻辑与核心执行命令均直接提取自当前脚本代码。
@@ -15,7 +15,7 @@
 
 ### 1. 运行模式与命令行参数解析（`init_runtime_mode "$@"`，L63-L93）
 - `--help` / `-h`：调用 `show_help` 打印帮助信息后 `exit 0`。
-- `--version` / `-v`：打印 `debian12menu.sh v1.2.10` 后 `exit 0`。
+- `--version` / `-v`：打印 `debian12menu.sh v1.3.0` 后 `exit 0`。
 - `--preview` / `-p`：强制设置 `PREVIEW_MODE=1`，打印：`【本地预览模式】已通过 --preview 参数启用纯菜单 UI 预览模式（仅模拟提示，不修改系统）。`
 - 其他未知参数：打印 `提示：已忽略未知参数 '<参数>'（使用 --help 查看支持的参数）。` 并继续。
 - **非 Linux 自动降级**：若未传 `--preview` 且 `uname -s` 结果不为 `Linux`，自动设 `PREVIEW_MODE=1`，打印：`【本地预览模式】检测到非 Linux 环境 (<os_name>)，已自动进入纯菜单 UI 预览模式。` 及 `所有各级菜单可正常交互跳转，点击具体功能仅打印模拟提示，不会修改本机系统。`
@@ -41,7 +41,7 @@
 ```text
 脚本入口 main() -> init_runtime_mode() -> install_shortcut() -> main_menu()
 │
-├── 主菜单：Debian 12 VPS 运维管理菜单 (1.2.10)[ [预览模式]]
+├── 主菜单：Debian 12 VPS 运维管理菜单 (1.3.0)[ [预览模式]]
 │   提示词：请输入选项 [0-4, 9]: 
 │   无效输入：无效输入，请输入 0-4 或 9。  |  EOF：exit 0
 │   │
@@ -83,12 +83,14 @@
 │   │               ├── [输入 5] ──▶ 5. IP 净化 - 中枢                          [执行后按回车返回常用软件类菜单]
 │   │               ├── [输入 6] ──▶ 6. IP 净化 - 节点                          [执行后按回车返回常用软件类菜单]
 │   │               └── [输入 7] ──▶ 二级子菜单：4.7 WireGuard 隧道配置助手 (software_wireguard)
-│   │                                提示词：请输入选项 [0-4]: 
-│   │                                无效输入：无效输入，请输入 0-4 之间的数字。  |  [输入 0 / EOF]：返回常用软件类菜单（不额外暂停）
-│   │                                ├── [输入 1] ──▶ 1. 安装 WireGuard                              [执行后按回车返回本层]
-│   │                                ├── [输入 2] ──▶ 2. 生成一对新的公钥/私钥                        [执行后按回车返回本层]
-│   │                                ├── [输入 3] ──▶ 3. 交互式配置 / 更新 /etc/wireguard/wg0.conf   [执行后按回车返回本层]
-│   │                                └── [输入 4] ──▶ 4. 启动 / 重载 / 设开机自启                     [执行后按回车返回本层]
+│   │                                提示词：请输入选项 [0-6]: 
+│   │                                无效输入：无效输入，请输入 0-6 之间的数字。  |  [输入 0 / EOF]：返回常用软件类菜单（不额外暂停）
+│   │                                ├── [输入 1] ──▶ 1. 安装 WireGuard                                                              [执行后按回车返回本层]
+│   │                                ├── [输入 2] ──▶ 2. 生成一对新的公钥/私钥                                                        [执行后按回车返回本层]
+│   │                                ├── [输入 3] ──▶ 3. 交互式配置 / 更新 /etc/wireguard/wg0.conf                                    [执行后按回车返回本层]
+│   │                                ├── [输入 4] ──▶ 4. 启动 / 重载 / 设开机自启                                                     [执行后按回车返回本层]
+│   │                                ├── [输入 5] ──▶ 5. 查看 WG配置(nano /etc/wireguard/wg0.conf)                                   [执行后按回车返回本层]
+│   │                                └── [输入 6] ──▶ 6. 为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)          [执行后按回车返回本层]
 │   │
 │   ├── [输入 9] ──▶ 9. 更新本菜单脚本到最新版 (update_self)  [成功则 exec 重启自身；取消/失败/已是最新则按回车返回主菜单]
 │   └── [输入 0] ──▶ 打印 "已退出 Debian 12 运维管理菜单。" 并 exit 0
@@ -290,19 +292,22 @@
 #### 节点 `4 -> 7 -> 3`：`3. 交互式配置 / 更新 /etc/wireguard/wg0.conf`（`wg_configure_wg0`）
 - **前置校验与用户交互**：
   1. 校验 root 权限与 `command -v wg`。
-  2. 角色选择：`1. 末节客户端节点 (含 Endpoint 与 PersistentKeepalive = 25)`、`2. 中心服务端节点 (自动开启并持久化 net.ipv4.ip_forward=1，可选配置 NAT)`、`0. 取消返回`，提示：`请输入选项 [0-2]: `。
+  2. 角色选择：`1. 末节客户端节点 (含 Endpoint 与 PersistentKeepalive = 25)`、`2. 中心服务端节点 (自动开启并持久化 net.ipv4.ip_forward=1，默认纯内网隧道)`、`0. 取消返回`，提示：`请输入选项 [0-2]: `。
   3. 本机私钥提示：`请输入本机私钥 PrivateKey（直接回车将自动生成一对新密钥）: `（留空自动生成并带标签打印；非空则校验 44 位 Base64 `^[A-Za-z0-9+/]{43}=$`）。
   4. 监听端口循环提示：`请输入本机 WireGuard 监听端口（如 56666）: `（不可留空，强制校验 `1~65535` 纯数字）。
-  5. 内网地址循环提示：`请输入本机 WG 内网地址（如 10.0.0.2/24）: `（`is_valid_ipv4_cidr` 严格校验）。
+  5. 内网地址循环提示：
+     - 末节节点：`请输入本机 WG 内网地址 Address（如 10.1.1.2/32）: `
+     - 中心节点：`请输入本机 WG 内网地址 Address（如 10.1.1.1/24）: `
+     （均使用 `is_valid_ipv4_cidr` 严格校验）。
   6. 对端公钥循环提示：`请输入对端公钥 (PublicKey): `（强制校验 44 位 Base64）。
-  7. 允许网段循环提示：`请输入对端允许网段 AllowedIPs（如 10.0.0.0/24 或 10.0.0.2/32）: `（非空校验）。
-  8. 仅角色 `1` 额外提示：`请输入对端公网 Endpoint (IP:端口，如 1.2.3.4:56666): `（校验 `IP:端口`/`域名:端口`/`[IPv6]:端口` 且端口 `1~65535`）。
-  9. 仅角色 `2` 额外询问：`是否同时为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)？纯内网隧道可跳过 [y/N]: `；若选 `y|Y` 且已装 `nft`，再循环提示：`请输入需要做 NAT 伪装的 WG 内网网段（默认 10.0.0.0/24）: `（`is_valid_ipv4_cidr` 校验）。
+  7. 允许网段循环提示：`请输入对端 WG 内网地址的所属网段 AllowedIPs（如 10.1.1.0/24）: `（非空校验）。
+  8. 对端描述提示：`请输入对端 描述（如 某某中心 或 某某末节）：`（保存为 `PEER_DESC`，留空默认 `对端节点`）。
+  9. 仅角色 `1` 额外提示：`请输入对端公网IP及端口 Endpoint (如 1.2.3.4:56666): `（校验 `IP:端口`/`域名:端口`/`[IPv6]:端口` 且端口 `1~65535`）。
 - **核心执行动作/命令原文**：
   - 若 `/etc/wireguard/wg0.conf` 已存在：`cp -a "$wg_conf" "${wg_conf}.bak.<时间戳>" && chmod 600` 备份。
-  - 生成 `/etc/wireguard/wg0.conf` 并执行 `chmod 600 /etc/wireguard/wg0.conf`。
-  - 角色 `2`：写入 `net.ipv4.ip_forward=1` 至 `/etc/sysctl.d/99-wireguard.conf` 并执行 `sysctl -p /etc/sysctl.d/99-wireguard.conf`；若确认配置 NAT，则写入 `/etc/nftables.d/wg_nat.nft` → `ensure_nftables_main_conf` → `nft -c -f /etc/nftables.conf && nft -f /etc/nftables.conf`。
-- **执行结果反馈**：依次输出备份结果、配置文件生成及 600 权限确认、IPv4 转发持久化状态以及（若选）nftables NAT 启用结果；结束后 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
+  - 按规范结构化注释模板（含 `#本机为"末节"`/`#本机为"中心"`、`#----------本端配置-----------`、`#-----------对端 <PEER_DESC> 配置-----------`、底部 `#---未配置 nftables NAT 伪装---` / `#无`）生成 `/etc/wireguard/wg0.conf` 并执行 `chmod 600 /etc/wireguard/wg0.conf`。
+  - 角色 `2`（默认纯内网隧道）：写入 `net.ipv4.ip_forward=1` 至 `/etc/sysctl.d/99-wireguard.conf` 并执行 `sysctl -p /etc/sysctl.d/99-wireguard.conf`。
+- **执行结果反馈**：依次输出备份结果、配置文件生成及 600 权限确认；角色 `2` 输出 IPv4 转发持久化状态并提示如需出公网可使用第 6 项配置 NAT；结束后 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
 
 #### 节点 `4 -> 7 -> 4`：`4. 启动 / 重载 / 设开机自启`（`wg_manage_service`）
 - **前置校验与用户交互**：
@@ -314,6 +319,23 @@
   - 未启动：`wg-quick up wg0`
   - 开机自启与状态展示：`systemctl enable wg-quick@wg0` → `wg show`
 - **执行结果反馈**：输出重载/启动结果、开机自启设置状态以及 `wg show` 实时隧道详情；结束后 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
+
+#### 节点 `4 -> 7 -> 5`：`5. 查看 WG配置(nano /etc/wireguard/wg0.conf)`（`wg_view_config`）
+- **前置校验与用户交互**：校验 root 权限、`/etc/wireguard/wg0.conf` 是否存在及 `command -v nano` 是否已安装；编辑前自动记录临时快照。
+- **核心执行动作/命令原文**：`nano /etc/wireguard/wg0.conf`；退出后若内容有变更则保留带时间戳 `.bak` 备份（权限 `600`）并执行 `wg-quick strip wg0` 做语法校验。
+- **执行结果反馈**：文件或 `nano` 缺失时输出红色错误提示；若文件已修改则输出备份路径、语法校验结果并提示执行第 4 项使修改生效；结束后触发 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
+
+#### 节点 `4 -> 7 -> 6`：`6. 为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)`（`wg_configure_nat`）
+- **前置校验与用户交互**：
+  1. 校验 root 权限与 `command -v nft`（缺失则提示先执行 `[3.2 安装并配置 nftables 端口转发]`）。
+  2. 若 `/etc/wireguard/wg0.conf` 存在且标注为 `#本机为"末节"`，提示 NAT 通常仅用于中心节点并询问：`是否仍要继续配置 NAT 伪装？[y/N]: `。
+  3. 循环提示：`请输入需要做 NAT 伪装的 WG 内网网段（默认 10.1.1.0/24）: `（留空默认 `10.1.1.0/24`，使用 `is_valid_ipv4_cidr` 严格校验）。
+- **核心执行动作/命令原文**：
+  - 若 `net.ipv4.ip_forward != 1`，自动写入 `/etc/sysctl.d/99-wireguard.conf` 并执行 `sysctl -p /etc/sysctl.d/99-wireguard.conf`。
+  - 写入 `/etc/nftables.d/wg_nat.nft`（幂等重建 `table inet wg_nat` 与 `oifname != "wg0" ip saddr ${wg_subnet} masquerade`）
+  - 调用 `ensure_nftables_main_conf` → `nft -c -f /etc/nftables.conf && nft -f /etc/nftables.conf`
+  - 若 `/etc/wireguard/wg0.conf` 存在，先 `.bak` 备份再仅替换 NAT 注释块区间（保留用户后续追加的 `[Peer]` 等全部配置），同步为 `#---已配置nftables NAT 伪装，末节节点可通过本机访问公网---` + 逐行 `#` 注释规则 + `#---NAT END---`，保持权限 `chmod 600`。
+- **执行结果反馈**：输出 NAT 配置与持久化成功信息及 `wg0.conf` 注释块安全同步结果（或失败报错）；结束后 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
 
 ---
 

@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.2.10"
+SCRIPT_VERSION="1.3.0"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -1267,7 +1267,7 @@ config_scheduled_reboot() {
                 echo -e "${YELLOW}提示：检测到当前系统时区为 '${cur_tz:-未知}'（非北京时间）。${PLAIN}"
                 echo -e "${YELLOW}定时重启默认以北京时间为准；切换系统时区为 Asia/Shanghai 并重启 cron 可能会影响系统日志与其他定时任务的时间基准。${PLAIN}"
                 local tz_confirm=""
-                read_menu_choice "是否立即将系统时区切换为北京时间 (Asia/Shanghai)？默认回车切换，输入 n 保留当前时区 [Y/n]: " tz_confirm || tz_confirm="y"
+                read_menu_choice "是否立即将系统时区切换为北京时间 (Asia/Shanghai)？默认回车切换，输入 n 保留当前时区 [Y/n]: " tz_confirm || tz_confirm="n"
                 case "${tz_confirm,,}" in
                     ""|y|yes)
                         if ! config_set_timezone; then
@@ -1691,6 +1691,19 @@ wg_generate_keypair() {
     echo "公钥 (PublicKey  - 发给对端配置): ${pub_key}"
 }
 
+# 向标准输出生成 WireGuard 配置文件底部的 NAT 状态注释块（根据 /etc/nftables.d/wg_nat.nft 实际状态）
+emit_wg_nat_comment_block() {
+    local nat_file="/etc/nftables.d/wg_nat.nft"
+    if [[ -s "$nat_file" ]]; then
+        echo "#---已配置nftables NAT 伪装，末节节点可通过本机访问公网---"
+        awk '!/^[[:space:]]*#/ && NF { print "#" $0 }' "$nat_file"
+    else
+        echo "#---未配置 nftables NAT 伪装---"
+        echo "#无"
+    fi
+    echo "#---NAT END---"
+}
+
 wg_configure_wg0() {
     require_root || return 1
 
@@ -1702,7 +1715,7 @@ wg_configure_wg0() {
     echo ""
     echo -e "${CYAN}请选择本机 WireGuard 节点角色：${PLAIN}"
     echo "  1. 末节客户端节点 (含 Endpoint 与 PersistentKeepalive = 25)"
-    echo "  2. 中心服务端节点 (自动开启并持久化 net.ipv4.ip_forward=1，可选配置 NAT)"
+    echo "  2. 中心服务端节点 (自动开启并持久化 net.ipv4.ip_forward=1，默认纯内网隧道)"
     echo "  0. 取消返回"
     local wg_role=""
     read_menu_choice "请输入选项 [0-2]: " wg_role || return 0
@@ -1744,13 +1757,15 @@ wg_configure_wg0() {
     done
 
     # 3. 本机 WG 内网地址（严格校验 IPv4/CIDR）
+    local addr_prompt="请输入本机 WG 内网地址 Address（如 10.1.1.2/32）: "
+    [[ "$wg_role" == "2" ]] && addr_prompt="请输入本机 WG 内网地址 Address（如 10.1.1.1/24）: "
     local local_addr=""
     while true; do
-        read_menu_choice "请输入本机 WG 内网地址（如 10.0.0.2/24）: " local_addr || return 0
+        read_menu_choice "$addr_prompt" local_addr || return 0
         if is_valid_ipv4_cidr "$local_addr"; then
             break
         fi
-        echo -e "${RED}输入无效：请填写合法的 IPv4/掩码 地址（例如 10.0.0.2/24）。${PLAIN}"
+        echo -e "${RED}输入无效：请填写合法的 IPv4/掩码 地址（例如 10.1.1.2/32 或 10.1.1.1/24）。${PLAIN}"
     done
 
     # 4. 对端公钥（严格校验 44 位 Base64）
@@ -1764,22 +1779,25 @@ wg_configure_wg0() {
     done
 
     # 5. 对端允许网段 AllowedIPs
-    local allowed_hint="10.0.0.0/24"
-    [[ "$wg_role" == "2" ]] && allowed_hint="10.0.0.2/32"
     local peer_allowed=""
     while true; do
-        read_menu_choice "请输入对端允许网段 AllowedIPs（如 ${allowed_hint}）: " peer_allowed || return 0
+        read_menu_choice "请输入对端 WG 内网地址的所属网段 AllowedIPs（如 10.1.1.0/24）: " peer_allowed || return 0
         if [[ -n "$peer_allowed" ]]; then
             break
         fi
         echo -e "${RED}AllowedIPs 不能为空，请重新输入。${PLAIN}"
     done
 
-    # 6. 若为末节客户端节点，输入对端公网 IP:端口（支持 IPv4:端口、域名:端口、[IPv6]:端口）
+    # 6. 对端描述（末节与中心节点均询问，留空默认“对端节点”）
+    local PEER_DESC=""
+    read_menu_choice "请输入对端 描述（如 某某中心 或 某某末节）：" PEER_DESC || return 0
+    [[ -z "$PEER_DESC" ]] && PEER_DESC="对端节点"
+
+    # 7. 若为末节客户端节点，输入对端公网 IP:端口（支持 IPv4:端口、域名:端口、[IPv6]:端口）
     local peer_endpoint=""
     if [[ "$wg_role" == "1" ]]; then
         while true; do
-            read_menu_choice "请输入对端公网 Endpoint (IP:端口，如 1.2.3.4:56666): " peer_endpoint || return 0
+            read_menu_choice "请输入对端公网IP及端口 Endpoint (如 1.2.3.4:56666): " peer_endpoint || return 0
             if [[ "$peer_endpoint" =~ ^([^:[:space:]]+|\[[^][:space:]]+\]):([1-9][0-9]*)$ ]] && (( BASH_REMATCH[2] >= 1 && BASH_REMATCH[2] <= 65535 )); then
                 break
             fi
@@ -1803,36 +1821,54 @@ wg_configure_wg0() {
     fi
 
     if [[ "$wg_role" == "1" ]]; then
-        cat > "$wg_conf" <<EOF
+        {
+            cat <<EOF
+#
+#本机为"末节"
+#
+#----------本端配置-----------
 [Interface]
-PrivateKey = ${local_priv}
 Address = ${local_addr}
 ListenPort = ${listen_port}
-
+PrivateKey = ${local_priv}
+#
+#-----------对端 ${PEER_DESC} 配置-----------
 [Peer]
 PublicKey = ${peer_pub}
 Endpoint = ${peer_endpoint}
 AllowedIPs = ${peer_allowed}
 PersistentKeepalive = 25
+#
 EOF
+            emit_wg_nat_comment_block
+        } > "$wg_conf"
     else
-        cat > "$wg_conf" <<EOF
+        {
+            cat <<EOF
+#
+#本机为"中心"
+#
+#----------本端配置-----------
 [Interface]
-PrivateKey = ${local_priv}
 Address = ${local_addr}
 ListenPort = ${listen_port}
-
+PrivateKey = ${local_priv}
+#
+#-----------对端 ${PEER_DESC} 配置-----------
 [Peer]
 PublicKey = ${peer_pub}
 AllowedIPs = ${peer_allowed}
+#
 EOF
+            emit_wg_nat_comment_block
+        } > "$wg_conf"
     fi
 
     chmod 600 "$wg_conf"
     echo -e "${GREEN}已生成配置文件 ${wg_conf} 并设置权限为 600。${PLAIN}"
 
     if [[ "$wg_role" == "2" ]]; then
-        echo -e "${CYAN}中心服务端节点：正在开启并持久化 net.ipv4.ip_forward=1...${PLAIN}"
+        echo -e "${CYAN}中心服务端节点：正在开启并持久化 net.ipv4.ip_forward=1（默认纯内网隧道模式）...${PLAIN}"
         mkdir -p /etc/sysctl.d
         echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-wireguard.conf
         if sysctl -p /etc/sysctl.d/99-wireguard.conf; then
@@ -1840,46 +1876,7 @@ EOF
         else
             echo -e "${YELLOW}警告：sysctl -p /etc/sysctl.d/99-wireguard.conf 执行异常，请手动核查。${PLAIN}"
         fi
-
-        local nat_confirm=""
-        read_menu_choice "是否同时为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)？纯内网隧道可跳过 [y/N]: " nat_confirm || nat_confirm="N"
-        case "$nat_confirm" in
-            y|Y)
-                if ! command -v nft >/dev/null 2>&1; then
-                    echo -e "${YELLOW}未检测到 nft 命令，请先执行 [3.2 安装并配置 nftables] 后再配置 NAT。${PLAIN}"
-                else
-                    local wg_subnet=""
-                    while true; do
-                        read_menu_choice "请输入需要做 NAT 伪装的 WG 内网网段（默认 10.0.0.0/24）: " wg_subnet || { wg_subnet="10.0.0.0/24"; break; }
-                        [[ -z "$wg_subnet" ]] && wg_subnet="10.0.0.0/24"
-                        if is_valid_ipv4_cidr "$wg_subnet"; then
-                            break
-                        fi
-                        echo -e "${RED}网段格式无效：请输入合法的 IPv4/掩码（例如 10.0.0.0/24）。${PLAIN}"
-                    done
-
-                    mkdir -p /etc/nftables.d
-                    cat > /etc/nftables.d/wg_nat.nft <<EOF
-# Managed by debian12menu.sh - WireGuard Server NAT
-table inet wg_nat
-delete table inet wg_nat
-
-table inet wg_nat {
-    chain postrouting {
-        type nat hook postrouting priority srcnat; policy accept;
-        oifname != "wg0" ip saddr ${wg_subnet} masquerade
-    }
-}
-EOF
-                    ensure_nftables_main_conf
-                    if nft -c -f /etc/nftables.conf && nft -f /etc/nftables.conf; then
-                        echo -e "${GREEN}已成功配置并持久化 WireGuard nftables NAT (/etc/nftables.d/wg_nat.nft)。${PLAIN}"
-                    else
-                        echo -e "${RED}WireGuard NAT 规则校验或加载失败，请检查 /etc/nftables.conf 与 /etc/nftables.d/wg_nat.nft。${PLAIN}"
-                    fi
-                fi
-                ;;
-        esac
+        echo -e "${CYAN}提示：若后续需要让末节节点经本机访问公网，请在 WireGuard 菜单中选择第 6 项配置 nftables NAT 伪装。${PLAIN}"
     fi
 }
 
@@ -1947,6 +1944,178 @@ wg_manage_service() {
     echo "----------------------------------------"
 }
 
+wg_view_config() {
+    require_root || return 1
+
+    local wg_conf="/etc/wireguard/wg0.conf"
+    if [[ ! -f "$wg_conf" ]]; then
+        echo -e "${RED}错误：配置文件 ${wg_conf} 尚未生成，请先执行 [3. 交互式配置 / 更新 /etc/wireguard/wg0.conf]。${PLAIN}"
+        return 1
+    fi
+
+    if ! command -v nano >/dev/null 2>&1; then
+        echo -e "${RED}错误：未检测到 nano 编辑器，请先执行 [2.1 安装常用依赖] 或手动安装 nano。${PLAIN}"
+        return 1
+    fi
+
+    local pre_bak=""
+    pre_bak="$(mktemp /etc/wireguard/.wg0.conf.view.XXXXXX 2>/dev/null)" || pre_bak=""
+    if [[ -n "$pre_bak" ]]; then
+        chmod 600 "$pre_bak" 2>/dev/null || true
+        if ! cp -a "$wg_conf" "$pre_bak" 2>/dev/null; then
+            rm -f "$pre_bak"
+            pre_bak=""
+        fi
+    fi
+    [[ -n "$pre_bak" ]] && trap "rm -f $(printf '%q' "$pre_bak")" INT TERM HUP
+
+    nano "$wg_conf"
+    chmod 600 "$wg_conf" 2>/dev/null || true
+
+    if [[ -n "$pre_bak" && -f "$pre_bak" ]]; then
+        if ! cmp -s "$pre_bak" "$wg_conf"; then
+            local saved_bak="${wg_conf}.bak.$(date +%Y%m%d%H%M%S)"
+            if cp -a "$pre_bak" "$saved_bak" && chmod 600 "$saved_bak"; then
+                echo -e "${YELLOW}检测到配置已修改，编辑前原文件已备份至：${saved_bak}${PLAIN}"
+            fi
+            if command -v wg-quick >/dev/null 2>&1; then
+                if wg-quick strip wg0 >/dev/null 2>&1; then
+                    echo -e "${GREEN}配置语法校验通过（wg-quick strip wg0）。${PLAIN}"
+                else
+                    echo -e "${RED}警告：检测到 ${wg_conf} 存在语法问题，请复查后再重载！${PLAIN}"
+                fi
+            fi
+            echo -e "${CYAN}提示：如需使修改生效，请选择第 4 项 [启动 / 重载 / 设开机自启]。${PLAIN}"
+        fi
+        rm -f "$pre_bak"
+    fi
+    trap - INT TERM HUP
+}
+
+wg_configure_nat() {
+    require_root || return 1
+
+    if ! command -v nft >/dev/null 2>&1; then
+        echo -e "${YELLOW}未检测到 nft 命令，请先执行 [3.2 安装并配置 nftables 端口转发] 后再配置 NAT。${PLAIN}"
+        return 1
+    fi
+
+    local wg_conf="/etc/wireguard/wg0.conf"
+    if [[ -f "$wg_conf" ]] && grep -qE '^#[[:space:]]*本机为.*末节' "$wg_conf"; then
+        echo -e "${YELLOW}提示：检测到当前 ${wg_conf} 标注为“末节”节点，nftables NAT 伪装通常仅用于“中心”节点。${PLAIN}"
+        local role_confirm=""
+        read_menu_choice "是否仍要继续配置 NAT 伪装？[y/N]: " role_confirm || role_confirm="N"
+        case "${role_confirm,,}" in
+            y|yes) ;;
+            *)
+                echo -e "${YELLOW}已取消 NAT 配置。${PLAIN}"
+                return 0
+                ;;
+        esac
+    fi
+
+    local wg_subnet=""
+    while true; do
+        read_menu_choice "请输入需要做 NAT 伪装的 WG 内网网段（默认 10.1.1.0/24）: " wg_subnet || return 0
+        [[ -z "$wg_subnet" ]] && wg_subnet="10.1.1.0/24"
+        if is_valid_ipv4_cidr "$wg_subnet"; then
+            break
+        fi
+        echo -e "${RED}网段格式无效：请输入合法的 IPv4/掩码（例如 10.1.1.0/24）。${PLAIN}"
+    done
+
+    # 确保内核 IPv4 转发已开启并持久化（防止跳过第 3 项直接配置 NAT 时转发未开启）
+    if [[ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)" != "1" ]]; then
+        echo -e "${CYAN}检测到 net.ipv4.ip_forward 未开启，正在开启并持久化...${PLAIN}"
+        mkdir -p /etc/sysctl.d
+        echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-wireguard.conf
+        if sysctl -p /etc/sysctl.d/99-wireguard.conf; then
+            echo -e "${GREEN}IPv4 转发已持久化至 /etc/sysctl.d/99-wireguard.conf 并生效。${PLAIN}"
+        else
+            echo -e "${YELLOW}警告：IPv4 转发开启失败，NAT 伪装可能无法生效，请手动检查 sysctl 配置。${PLAIN}"
+        fi
+    fi
+
+    mkdir -p /etc/nftables.d || {
+        echo -e "${RED}创建目录 /etc/nftables.d 失败。${PLAIN}"
+        return 1
+    }
+
+    local nat_file="/etc/nftables.d/wg_nat.nft"
+    cat > "$nat_file" <<EOF
+# Managed by debian12menu.sh - WireGuard Server NAT
+table inet wg_nat
+delete table inet wg_nat
+
+table inet wg_nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname != "wg0" ip saddr ${wg_subnet} masquerade
+    }
+}
+EOF
+
+    ensure_nftables_main_conf || return 1
+    if ! nft -c -f /etc/nftables.conf || ! nft -f /etc/nftables.conf; then
+        echo -e "${RED}WireGuard NAT 规则校验或加载失败，请检查 /etc/nftables.conf 与 ${nat_file}。${PLAIN}"
+        return 1
+    fi
+
+    echo -e "${GREEN}已成功配置并持久化 WireGuard nftables NAT (${nat_file})。${PLAIN}"
+
+    if [[ -f "$wg_conf" ]]; then
+        local wg_bak="${wg_conf}.bak.$(date +%Y%m%d%H%M%S)"
+        if cp -a "$wg_conf" "$wg_bak" && chmod 600 "$wg_bak"; then
+            echo -e "${YELLOW}已备份原 WireGuard 配置至：${wg_bak}${PLAIN}"
+        fi
+
+        local tmp_wg nat_block
+        tmp_wg="$(mktemp)" || {
+            echo -e "${YELLOW}警告：创建临时文件失败，未能同步更新 ${wg_conf} 底部的 NAT 注释块。${PLAIN}"
+            return 0
+        }
+        nat_block="$(emit_wg_nat_comment_block)"
+
+        # 仅替换 NAT 注释块区间（支持成对标记、无 END 标记旧文件及多块自动去重），绝不截断用户后续追加的 [Peer] 等配置
+        NAT_BLOCK="$nat_block" awk '
+            BEGIN { in_nat = 0; replaced = 0 }
+            !in_nat && (/^#---未配置 nftables NAT 伪装---$/ || /^#---已配置nftables NAT 伪装，末节节点可通过本机访问公网---$/) {
+                if (!replaced) {
+                    print ENVIRON["NAT_BLOCK"]
+                    replaced = 1
+                }
+                in_nat = 1
+                next
+            }
+            in_nat {
+                if (/^#---NAT END---$/) {
+                    in_nat = 0
+                    next
+                }
+                # 兼容不含 #---NAT END--- 的旧文件：遇到非注释行说明进入用户后续配置段，立即停止跳过并保留该行
+                if ($0 !~ /^#/) {
+                    in_nat = 0
+                    print
+                }
+                next
+            }
+            { print }
+            END {
+                if (!replaced) {
+                    print "#"
+                    print ENVIRON["NAT_BLOCK"]
+                }
+            }
+        ' "$wg_conf" > "$tmp_wg"
+        cat "$tmp_wg" > "$wg_conf"
+        chmod 600 "$wg_conf"
+        rm -f "$tmp_wg"
+        echo -e "${GREEN}已安全同步更新 ${wg_conf} 中的 NAT 状态注释块（保留其余全部配置）。${PLAIN}"
+    else
+        echo -e "${YELLOW}提示：当前尚未生成 ${wg_conf}，NAT 规则已生效持久化；生成配置后可再次运行本项以同步注释。${PLAIN}"
+    fi
+}
+
 # 4.7 WireGuard 隧道配置助手（三级子菜单）
 software_wireguard() {
     while true; do
@@ -1958,11 +2127,13 @@ software_wireguard() {
         echo "  2. 生成一对新的公钥/私钥"
         echo "  3. 交互式配置 / 更新 /etc/wireguard/wg0.conf"
         echo "  4. 启动 / 重载 / 设开机自启"
+        echo "  5. 查看 WG配置(nano /etc/wireguard/wg0.conf)"
+        echo "  6. 为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
         echo -e "${CYAN}========================================${PLAIN}"
         local wg_choice=""
-        read_menu_choice "请输入选项 [0-4]: " wg_choice || return 0
+        read_menu_choice "请输入选项 [0-6]: " wg_choice || return 0
 
         case "$wg_choice" in
             1)
@@ -1981,11 +2152,19 @@ software_wireguard() {
                 run_or_preview "4.7.4 启动 / 重载 WireGuard 并设开机自启" wg_manage_service
                 pause_and_continue
                 ;;
+            5)
+                run_or_preview "4.7.5 查看 WG配置(nano /etc/wireguard/wg0.conf)" wg_view_config
+                pause_and_continue
+                ;;
+            6)
+                run_or_preview "4.7.6 为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)" wg_configure_nat
+                pause_and_continue
+                ;;
             0)
                 return 0
                 ;;
             *)
-                echo -e "${RED}无效输入，请输入 0-4 之间的数字。${PLAIN}"
+                echo -e "${RED}无效输入，请输入 0-6 之间的数字。${PLAIN}"
                 ;;
         esac
     done
