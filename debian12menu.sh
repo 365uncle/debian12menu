@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.3.2"
+SCRIPT_VERSION="1.3.3"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -2318,7 +2318,7 @@ wg_configure_wg0() {
         local local_ip="${local_addr%%/*}"
         local default_allowed_ips="${local_ip%.*}.0/24"
         while true; do
-            read_menu_choice "请输入 ${PEER_DESC} 的所属 WG 网段 AllowedIPs（默认 ${default_allowed_ips}，回车默认）：" peer_allowed || return 0
+            read_menu_choice "请输入 ${PEER_DESC} 的所属 WG 网段 AllowedIPs（回车默认 ${default_allowed_ips}）：" peer_allowed || return 0
             [[ -z "$peer_allowed" ]] && peer_allowed="$default_allowed_ips"
             if is_valid_wg_allowed_ips "$peer_allowed"; then
                 break
