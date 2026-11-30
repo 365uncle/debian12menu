@@ -47,7 +47,7 @@ debian12
   - 输入与调度：`read_menu_choice`（自动剔除 `\r` 与空白并安全处理 EOF）、`pause_and_continue`、`init_runtime_mode`、`run_or_preview`、`show_help`
   - 权限与远程执行：`require_root`、`run_remote_script`（`mktemp` + `curl -fsSL`/`wget` + 非空与 `bash -n` 校验 + 独立子 Shell 透传参数 + 自动清理）
   - SSH 双保险：`backup_ssh_configs`、`restore_ssh_configs`、`reload_or_restart_ssh_service`、`ssh_trap_rollback`、`insert_sshd_global_lines`、`set_ssh_ports`、`set_ssh_auth_options`、`set_ssh_root_login`、`detect_ssh_authorized_keys`
-  - 防火墙与 WireGuard 辅助：`ensure_nftables_main_conf`、`emit_wg_nat_comment_block`、`wg_install_pkg`、`wg_generate_keypair`、`wg_configure_wg0`、`wg_manage_service`、`wg_view_config`、`wg_configure_nat`
+  - 防火墙与 WireGuard 辅助：`ensure_nftables_main_conf`、`is_valid_wg_allowed_ips`、`_wg_allowed_has_wide_prefix`、`_wg_prune_backups`、`emit_wg_nat_comment_block`、`wg_collect_peers`、`sync_wg_nat_comment_block`、`wg_rewrite_conf`、`wg_peer_add`、`wg_peer_del`、`wg_install_pkg`、`wg_generate_keypair`、`wg_configure_wg0`、`wg_manage_service`、`wg_view_config`、`wg_configure_nat`
   - 网络与系统校验：`is_valid_ipv4`、`is_valid_ipv4_cidr`、`is_pkg_installed`、`get_current_timezone`
 
 ### 2.2 快捷指令安装与自更新机制
@@ -108,6 +108,12 @@ debian12
 
 ## 4. 迭代记录
 
+- **v1.3.1** (`2026-11-30`)
+  - 升级 `4.7 WireGuard 隧道配置助手`：
+    - 子菜单第 `3` 项更名为 `3. 交互式一键配置/更新`；配置方式菜单扩展为 4 项（末节客户端 / 中心完整配置 / 手动增加 peer 末节 / 删除指定 peer 末节）。
+    - 末节客户端 `AllowedIPs` 支持基于本端 `Address` 前三位自动推导默认 `/24` 网段；中心服务端支持循环录入多个末节 Peer（`AllowedIPs` 强制手输 + 宽掩码二次确认 + 防重复校验），并新增 `wg_collect_peers`、`wg_peer_add`、`wg_peer_del`、`wg_rewrite_conf` 支持无损增删指定末节（含头注释与 NAT 注释块同步自检）。
+    - 子菜单第 `6` 项更名为 `6. 配置 nftables NAT 伪装 (客户端经中心节点可访问公网)`，升级为状态自适应“开启 / 删除”双向开关（含仅残留注释自动清理续配、无 `nft` 时仍可清理残留文件/注释）；添加与删除均精准操作 `/etc/nftables.d/wg_nat.nft` 及 `inet wg_nat` 表，通过 `sync_wg_nat_comment_block` 双向同步 `wg0.conf` 底部 NAT 注释块（带 `#---NAT END---` 结束标记与临时文件 `EXIT` 清理钩子）。
+    - 同步更新 `LOGIC_TREE.md` 与 `README.md`。
 - **v1.3.0** (`2026-11-30`)
   - 重构 `4.7 WireGuard 隧道配置助手`：
     - 优化末节与中心节点交互提示词，并在 `AllowedIPs` 后新增对端描述 `PEER_DESC` 输入（留空默认 `对端节点`）。

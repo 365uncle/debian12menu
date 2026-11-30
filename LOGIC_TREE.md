@@ -87,10 +87,10 @@
 │   │                                无效输入：无效输入，请输入 0-6 之间的数字。  |  [输入 0 / EOF]：返回常用软件类菜单（不额外暂停）
 │   │                                ├── [输入 1] ──▶ 1. 安装 WireGuard                                                              [执行后按回车返回本层]
 │   │                                ├── [输入 2] ──▶ 2. 生成一对新的公钥/私钥                                                        [执行后按回车返回本层]
-│   │                                ├── [输入 3] ──▶ 3. 交互式配置 / 更新 /etc/wireguard/wg0.conf                                    [执行后按回车返回本层]
+│   │                                ├── [输入 3] ──▶ 3. 交互式一键配置/更新                                                          [执行后按回车返回本层]
 │   │                                ├── [输入 4] ──▶ 4. 启动 / 重载 / 设开机自启                                                     [执行后按回车返回本层]
 │   │                                ├── [输入 5] ──▶ 5. 查看 WG配置(nano /etc/wireguard/wg0.conf)                                   [执行后按回车返回本层]
-│   │                                └── [输入 6] ──▶ 6. 为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)          [执行后按回车返回本层]
+│   │                                └── [输入 6] ──▶ 6. 配置 nftables NAT 伪装 (客户端经中心节点可访问公网)                         [执行后按回车返回本层]
 │   │
 │   ├── [输入 9] ──▶ 9. 更新本菜单脚本到最新版 (update_self)  [成功则 exec 重启自身；取消/失败/已是最新则按回车返回主菜单]
 │   └── [输入 0] ──▶ 打印 "已退出 Debian 12 运维管理菜单。" 并 exit 0
@@ -289,25 +289,46 @@
   `priv_key="$(wg genkey)"` 与 `pub_key="$(printf '%s' "$priv_key" | wg pubkey)"`
 - **执行结果反馈**：成功分行带中文标签打印 `私钥 (PrivateKey - 填进本机配置): <私钥>` 与 `公钥 (PublicKey  - 发给对端配置): <公钥>`；结束后 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
 
-#### 节点 `4 -> 7 -> 3`：`3. 交互式配置 / 更新 /etc/wireguard/wg0.conf`（`wg_configure_wg0`）
+#### 节点 `4 -> 7 -> 3`：`3. 交互式一键配置/更新`（`wg_configure_wg0`）
 - **前置校验与用户交互**：
   1. 校验 root 权限与 `command -v wg`。
-  2. 角色选择：`1. 末节客户端节点 (含 Endpoint 与 PersistentKeepalive = 25)`、`2. 中心服务端节点 (自动开启并持久化 net.ipv4.ip_forward=1，默认纯内网隧道)`、`0. 取消返回`，提示：`请输入选项 [0-2]: `。
-  3. 本机私钥提示：`请输入本机私钥 PrivateKey（直接回车将自动生成一对新密钥）: `（留空自动生成并带标签打印；非空则校验 44 位 Base64 `^[A-Za-z0-9+/]{43}=$`）。
-  4. 监听端口循环提示：`请输入本机 WireGuard 监听端口（如 56666）: `（不可留空，强制校验 `1~65535` 纯数字）。
-  5. 内网地址循环提示：
-     - 末节节点：`请输入本机 WG 内网地址 Address（如 10.1.1.2/32）: `
-     - 中心节点：`请输入本机 WG 内网地址 Address（如 10.1.1.1/24）: `
-     （均使用 `is_valid_ipv4_cidr` 严格校验）。
-  6. 对端公钥循环提示：`请输入对端公钥 (PublicKey): `（强制校验 44 位 Base64）。
-  7. 允许网段循环提示：`请输入对端 WG 内网地址的所属网段 AllowedIPs（如 10.1.1.0/24）: `（非空校验）。
-  8. 对端描述提示：`请输入对端 描述（如 某某中心 或 某某末节）：`（保存为 `PEER_DESC`，留空默认 `对端节点`）。
-  9. 仅角色 `1` 额外提示：`请输入对端公网IP及端口 Endpoint (如 1.2.3.4:56666): `（校验 `IP:端口`/`域名:端口`/`[IPv6]:端口` 且端口 `1~65535`）。
+  2. 配置方式选择（`请选择 WireGuard 配置方式：`）：
+     - `1. 末节客户端节点 (含 Endpoint 与 PersistentKeepalive = 25)`
+     - `2. 中心服务端节点 (完整配置：自动开启并持久化 net.ipv4.ip_forward=1)`
+     - `3. 中心服务端节点（手动增加 peer 末节）` → 转入 `wg_peer_add`
+     - `4. 中心服务端节点（删除指定 peer 末节）` → 转入 `wg_peer_del`
+     - `0. 取消返回`
+     提示：`请输入选项 [0-4]: `（非法输入报错并取消）。
+  3. **方式 `1`（末节客户端节点）与方式 `2`（中心服务端完整配置）公共前 3 步**：
+     - 本机私钥：`请输入本机私钥 PrivateKey（直接回车将自动生成一对新密钥）: `（留空自动生成并带标签打印；非空校验 44 位 Base64）。
+     - 监听端口：`请输入本机 WireGuard 监听端口（如 56666）: `（不可留空，`1~65535`）。
+     - 内网地址：末节提示 `请输入本机 WG 内网地址 Address（如 10.1.1.2/32）: `，中心提示 `请输入本机 WG 内网地址 Address（如 10.1.1.1/24）: `（`is_valid_ipv4_cidr` 严格校验）。
+  4. **方式 `1`（末节客户端单 Peer）**：
+     - 对端公钥：`请输入对端公钥 (PublicKey): `（44 位 Base64）。
+     - 允许网段（基于本端 `Address` 前三位自动推导默认 `/24` 网段）：`请输入对端 WG 内网地址的所属网段 AllowedIPs（默认 <前三位>.0/24，回车默认）：`（回车默认；手输用 `is_valid_wg_allowed_ips` 校验）。
+     - 对端描述：`请输入对端 描述（如 某某中心 或 某某末节）：`（留空默认 `对端节点`）。
+     - 对端公网：`请输入对端公网IP及端口 Endpoint (如 1.2.3.4:56666): `（端口 `1~65535`）。
+  5. **方式 `2`（中心服务端多末节循环录入）**：
+     - 循环录入 `1~N` 个末节 Peer：
+       - `请输入末节 N 公钥 (PublicKey): `（44 位 Base64 + 防重复）。
+       - `请输入末节 WG 的具体内网地址 AllowedIPs（如 10.1.1.2/32）: `（**强制手输无默认值**，`is_valid_wg_allowed_ips` 校验 + 宽掩码 `_wg_allowed_has_wide_prefix` 黄色提示并 `[y/N]` 二次确认 + 防重复）。
+       - `请输入该末节描述（如 某地末节，回车默认 末节N）: `（留空默认 `末节N`）。
+       - `是否继续添加其他末节节点？[y/N]: `（`y`/`yes` 继续，其余结束录入）。
+  6. **方式 `3`（手动增加 peer 末节，`wg_peer_add`）**：
+     - 校验 `/etc/wireguard/wg0.conf` 存在且标注为中心节点（`^#[[:space:]]*本机为.*中心`），否则报错引导至第 2 项。
+     - 调用 `wg_collect_peers` 读取既有公钥与 `AllowedIPs` 集合，按与方式 `2` 相同的校验循环录入新末节（防与既有及本次重复），将新 Peer 块（含头注释）精准插入至 NAT 注释块之前，写入前自检 `[Peer]` 总数一致。
+  7. **方式 `4`（删除指定 peer 末节，`wg_peer_del`）**：
+     - 同前置校验；调用 `wg_collect_peers` 按顺序列出 `当前末节 Peer 列表：`（`编号. 备注_AllowedIPs`、`0. 取消`），循环提示 `请输入要删除的末节编号 [0-N]: `；确认后整块删除头注释 + `[Peer]`（保留其他 Peer 与 NAT 注释块），写入前自检剩余条数一致。
 - **核心执行动作/命令原文**：
-  - 若 `/etc/wireguard/wg0.conf` 已存在：`cp -a "$wg_conf" "${wg_conf}.bak.<时间戳>" && chmod 600` 备份。
-  - 按规范结构化注释模板（含 `#本机为"末节"`/`#本机为"中心"`、`#----------本端配置-----------`、`#-----------对端 <PEER_DESC> 配置-----------`、底部 `#---未配置 nftables NAT 伪装---` / `#无`）生成 `/etc/wireguard/wg0.conf` 并执行 `chmod 600 /etc/wireguard/wg0.conf`。
-  - 角色 `2`（默认纯内网隧道）：写入 `net.ipv4.ip_forward=1` 至 `/etc/sysctl.d/99-wireguard.conf` 并执行 `sysctl -p /etc/sysctl.d/99-wireguard.conf`。
-- **执行结果反馈**：依次输出备份结果、配置文件生成及 600 权限确认；角色 `2` 输出 IPv4 转发持久化状态并提示如需出公网可使用第 6 项配置 NAT；结束后 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
+  - 方式 `1`：先 `.bak` 备份再写入单 Peer 配置与 `emit_wg_nat_comment_block`，`chmod 600`。
+  - 方式 `2`：静默 `.bak` 备份，按数组批量写入 N 条 `[Peer]` 与 `emit_wg_nat_comment_block`，`chmod 600`；写入 `net.ipv4.ip_forward=1` 至 `/etc/sysctl.d/99-wireguard.conf` 并执行 `sysctl -p /etc/sysctl.d/99-wireguard.conf`。
+  - 方式 `3` / `4`：通过 `wg_rewrite_conf` 静默 `.bak` 备份、原子写回、设置 `chmod 600` 并静默调用 `sync_wg_nat_comment_block` 保持 NAT 注释块同步（不自动触发 `wg syncconf` 或重启网卡）。
+- **执行结果反馈**：
+  - 方式 `1`：输出配置文件生成及 `600` 权限确认。
+  - 方式 `2`：输出 IPv4 转发持久化状态及 `中心节点及 N 条末节peer 已配置完成`（不输出备份路径），提示如需公网访问可走第 6 项。
+  - 方式 `3`：输出 `已添加 N 条末节 Peer，当前共 M 条`，提示执行第 4 项生效。
+  - 方式 `4`：输出 `已删除 1 条末节 Peer（<备注>_<AllowedIPs>），当前剩余 M 条`，提示执行第 4 项生效。
+  - 结束后统一 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
 
 #### 节点 `4 -> 7 -> 4`：`4. 启动 / 重载 / 设开机自启`（`wg_manage_service`）
 - **前置校验与用户交互**：
@@ -325,17 +346,26 @@
 - **核心执行动作/命令原文**：`nano /etc/wireguard/wg0.conf`；退出后若内容有变更则保留带时间戳 `.bak` 备份（权限 `600`）并执行 `wg-quick strip wg0` 做语法校验。
 - **执行结果反馈**：文件或 `nano` 缺失时输出红色错误提示；若文件已修改则输出备份路径、语法校验结果并提示执行第 4 项使修改生效；结束后触发 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
 
-#### 节点 `4 -> 7 -> 6`：`6. 为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)`（`wg_configure_nat`）
-- **前置校验与用户交互**：
-  1. 校验 root 权限与 `command -v nft`（缺失则提示先执行 `[3.2 安装并配置 nftables 端口转发]`）。
-  2. 若 `/etc/wireguard/wg0.conf` 存在且标注为 `#本机为"末节"`，提示 NAT 通常仅用于中心节点并询问：`是否仍要继续配置 NAT 伪装？[y/N]: `。
-  3. 循环提示：`请输入需要做 NAT 伪装的 WG 内网网段（默认 10.1.1.0/24）: `（留空默认 `10.1.1.0/24`，使用 `is_valid_ipv4_cidr` 严格校验）。
+#### 节点 `4 -> 7 -> 6`：`6. 配置 nftables NAT 伪装 (客户端经中心节点可访问公网)`（`wg_configure_nat`）
+- **前置校验与用户交互**（状态自适应“开启 / 删除”双向开关）：
+  1. 校验 root 权限；检测 `command -v nft` 是否可用（仅在操作内核表或进入添加分支时要求存在，无 `nft` 时仍允许清理残留文件与注释）。
+  2. 综合检测专属持久化文件 `/etc/nftables.d/wg_nat.nft`、内核表 `nft list table inet wg_nat` 及 `/etc/wireguard/wg0.conf` 中的 `#---已配置nftables NAT 伪装` 标记：
+     - **情况 B1（仅残留 `wg0.conf` 注释、无实际规则与文件）**：提示 `检测到 /etc/wireguard/wg0.conf 残留已配置 NAT 注释（当前无实际 nftables NAT 规则），是否清理注释后重新配置？[y/N]: `（确认后自动清理注释并继续走情况 A）。
+     - **情况 B2（检测到存在实际规则文件或内核表）**：提示 `检测到当前已配置 nftables NAT 伪装，是否删除？[y/N]: `（输入 `y`/`yes` 执行清理，其余取消）。
+     - **情况 A（检测到未配置）**：
+       - 若 `/etc/wireguard/wg0.conf` 存在且标注为末节节点（`^#[[:space:]]*本机为.*末节`），提示并询问：`是否仍要继续配置 NAT 伪装？[y/N]: `。
+       - 优先从 `wg0.conf` 本端 `Address` 推导默认 `/24` 网段（否则默认 `10.1.1.0/24`），循环提示：`请输入需要做 NAT 伪装的 WG 内网网段（默认 <网段>）: `（留空采用默认值，`is_valid_ipv4_cidr` 严格校验）。
 - **核心执行动作/命令原文**：
-  - 若 `net.ipv4.ip_forward != 1`，自动写入 `/etc/sysctl.d/99-wireguard.conf` 并执行 `sysctl -p /etc/sysctl.d/99-wireguard.conf`。
-  - 写入 `/etc/nftables.d/wg_nat.nft`（幂等重建 `table inet wg_nat` 与 `oifname != "wg0" ip saddr ${wg_subnet} masquerade`）
-  - 调用 `ensure_nftables_main_conf` → `nft -c -f /etc/nftables.conf && nft -f /etc/nftables.conf`
-  - 若 `/etc/wireguard/wg0.conf` 存在，先 `.bak` 备份再仅替换 NAT 注释块区间（保留用户后续追加的 `[Peer]` 等全部配置），同步为 `#---已配置nftables NAT 伪装，末节节点可通过本机访问公网---` + 逐行 `#` 注释规则 + `#---NAT END---`，保持权限 `chmod 600`。
-- **执行结果反馈**：输出 NAT 配置与持久化成功信息及 `wg0.conf` 注释块安全同步结果（或失败报错）；结束后 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
+  - **情况 B（精准删除，零影响其他 nftables 规则）**：
+    - 仅执行 `rm -f /etc/nftables.d/wg_nat.nft`（不触碰目录内其他 `.nft` 文件及 `/etc/nftables.conf`）。
+    - 仅在 `nft list table inet wg_nat` 存在时执行 `nft delete table inet wg_nat`（严禁 `nft flush ruleset` 或重启清空其他业务表）。
+    - 若 `/etc/wireguard/wg0.conf` 存在，调用 `sync_wg_nat_comment_block` 安全将底部 NAT 注释块恢复为 `#---未配置 nftables NAT 伪装---` / `#无` / `#---NAT END---`（保留其余全部配置与 `600` 权限）。
+  - **情况 A（开启并持久化，精准加载单表）**：
+    - 若 `net.ipv4.ip_forward != 1`，自动写入 `/etc/sysctl.d/99-wireguard.conf` 并执行 `sysctl -p /etc/sysctl.d/99-wireguard.conf`。
+    - 写入 `/etc/nftables.d/wg_nat.nft`（幂等重建 `table inet wg_nat` 与 `oifname != "wg0" ip saddr ${wg_subnet} masquerade`）。
+    - 调用 `ensure_nftables_main_conf` 后，仅通过 `nft -c -f /etc/nftables.d/wg_nat.nft && nft -f /etc/nftables.d/wg_nat.nft` 精准加载专属表（不执行全量 `flush ruleset`，并对 `/etc/nftables.conf` 做只读语法检查 `nft -c -f /etc/nftables.conf`）。
+    - 若 `/etc/wireguard/wg0.conf` 存在，调用 `sync_wg_nat_comment_block` 安全同步为 `#---已配置nftables NAT 伪装，末节节点可通过本机访问公网---` + 逐行 `#` 注释规则 + `#---NAT END---`（保留用户后续追加的 `[Peer]` 等全部配置，权限 `600`）。
+- **执行结果反馈**：删除分支输出 `已成功删除 nftables NAT 伪装`；添加分支输出 NAT 配置持久化成功信息及 `wg0.conf` 注释块同步结果（或失败回滚报错）；结束后 `按回车键继续...` 返回 `4.7 WireGuard 隧道配置助手`。
 
 ---
 

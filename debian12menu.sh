@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.3.1"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -1691,6 +1691,41 @@ wg_generate_keypair() {
     echo "公钥 (PublicKey  - 发给对端配置): ${pub_key}"
 }
 
+# 校验 WireGuard AllowedIPs（支持单个或多个逗号分隔的合法 IPv4/IPv6 CIDR 网段）
+is_valid_wg_allowed_ips() {
+    local raw="$1"
+    [[ -n "$raw" ]] || return 1
+
+    local IFS=','
+    local items=()
+    read -ra items <<< "$raw"
+    (( ${#items[@]} > 0 )) || return 1
+    # 拒绝末尾悬空逗号（如 "10.1.1.0/24,"）
+    [[ "$raw" =~ ,[[:space:]]*$ ]] && return 1
+
+    local item="" ip="" prefix=""
+    for item in "${items[@]}"; do
+        # 去除首尾空白
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        [[ -n "$item" ]] || return 1
+
+        if is_valid_ipv4_cidr "$item"; then
+            continue
+        fi
+        # 兼容合法 IPv6/CIDR（如 ::/0、fd00::/64）
+        if [[ "$item" == *:* && "$item" == */* ]]; then
+            ip="${item%/*}"
+            prefix="${item#*/}"
+            if [[ "$ip" =~ ^[0-9a-fA-F:]+$ && "$prefix" =~ ^[0-9]+$ ]] && (( prefix >= 0 && prefix <= 128 )); then
+                continue
+            fi
+        fi
+        return 1
+    done
+    return 0
+}
+
 # 向标准输出生成 WireGuard 配置文件底部的 NAT 状态注释块（根据 /etc/nftables.d/wg_nat.nft 实际状态）
 emit_wg_nat_comment_block() {
     local nat_file="/etc/nftables.d/wg_nat.nft"
@@ -1704,6 +1739,476 @@ emit_wg_nat_comment_block() {
     echo "#---NAT END---"
 }
 
+# 判断 AllowedIPs 中是否含有宽掩码（IPv4 非 /32 或 IPv6 非 /128），用于中心节点提醒
+_wg_allowed_has_wide_prefix() {
+    local raw="$1" item=""
+    local IFS=','
+    for item in $raw; do
+        item="${item//[[:space:]]/}"
+        [[ -z "$item" ]] && continue
+        if [[ "$item" == *:* ]]; then
+            [[ "${item##*/}" == "128" ]] || return 0
+        else
+            [[ "${item##*/}" == "32" ]] || return 0
+        fi
+    done
+    return 1
+}
+
+# 解析 wg0.conf 中的全部 [Peer] 块，按出现顺序输出：start_line<TAB>end_line<TAB>desc<TAB>pubkey<TAB>allowed_ips
+wg_collect_peers() {
+    local wg_conf="${1:-/etc/wireguard/wg0.conf}"
+    [[ -f "$wg_conf" ]] || return 0
+
+    awk '
+        { lines[NR] = $0 }
+        END {
+            n = NR
+            for (i = 1; i <= n; i++) {
+                if (lines[i] ~ /^[[:space:]]*\[Peer\][[:space:]]*$/) {
+                    start = i
+                    desc = ""
+                    # 向上识别标准头注释 #-----------对端 <备注> 配置-----------
+                    if (i > 1 && lines[i - 1] ~ /^#-+对端[[:space:]]+.+[[:space:]]+配置-+$/) {
+                        start = i - 1
+                        d = lines[i - 1]
+                        sub(/^#-+对端[[:space:]]+/, "", d)
+                        sub(/[[:space:]]+配置-+$/, "", d)
+                        desc = d
+                        if (start > 1 && lines[start - 1] ~ /^[[:space:]]*#[[:space:]]*$/) {
+                            start = start - 1
+                        }
+                    }
+
+                    pub = ""
+                    allow = ""
+                    end = n
+                    for (j = i + 1; j <= n; j++) {
+                        if (lines[j] ~ /^[[:space:]]*\[Peer\][[:space:]]*$/ ||
+                            lines[j] ~ /^[[:space:]]*\[Interface\][[:space:]]*$/ ||
+                            lines[j] ~ /^#-+对端[[:space:]]+.+[[:space:]]+配置-+$/ ||
+                            lines[j] ~ /^#---未配置 nftables NAT 伪装---$/ ||
+                            lines[j] ~ /^#---已配置nftables NAT 伪装/) {
+                            end = j - 1
+                            # 若紧邻下段边界前是一行单独的 # 分隔符，留给下一段（避免吞掉 NAT 块前导 #）
+                            if (end > i && lines[end] ~ /^[[:space:]]*#[[:space:]]*$/) {
+                                end = end - 1
+                            }
+                            break
+                        }
+                        if (lines[j] ~ /^[[:space:]]*PublicKey[[:space:]]*=/) {
+                            v = lines[j]
+                            sub(/^[[:space:]]*PublicKey[[:space:]]*=[[:space:]]*/, "", v)
+                            sub(/[[:space:]]+$/, "", v)
+                            pub = v
+                        } else if (lines[j] ~ /^[[:space:]]*AllowedIPs[[:space:]]*=/) {
+                            v = lines[j]
+                            sub(/^[[:space:]]*AllowedIPs[[:space:]]*=[[:space:]]*/, "", v)
+                            sub(/[[:space:]]+$/, "", v)
+                            allow = v
+                        }
+                    }
+
+                    if (desc == "") {
+                        if (length(pub) >= 8) {
+                            desc = substr(pub, 1, 8)
+                        } else {
+                            desc = "未知Peer"
+                        }
+                    }
+                    printf "%d\t%d\t%s\t%s\t%s\n", start, end, desc, pub, allow
+                    i = end
+                }
+            }
+        }
+    ' "$wg_conf"
+}
+
+# 清理多余历史备份，仅保留最近 N 个 wg0.conf.bak.*（默认保留 5 个，防止含私钥备份无限堆积）
+_wg_prune_backups() {
+    local wg_conf="${1:-/etc/wireguard/wg0.conf}"
+    local keep="${2:-5}"
+    local -a baks=()
+    local f=""
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && baks+=("$f")
+    done < <(ls -1t "${wg_conf}.bak."* 2>/dev/null || true)
+    if (( ${#baks[@]} > keep )); then
+        local idx
+        for (( idx = keep; idx < ${#baks[@]}; idx++ )); do
+            rm -f "${baks[$idx]}" 2>/dev/null || true
+        done
+    fi
+}
+
+# 安全双向同步 /etc/wireguard/wg0.conf 底部的 NAT 状态注释块（不截断用户后续追加的 [Peer] 等配置）
+sync_wg_nat_comment_block() {
+    local wg_conf="${1:-/etc/wireguard/wg0.conf}"
+    local mode="${2:-verbose}"
+    [[ -f "$wg_conf" ]] || return 1
+
+    if [[ "$mode" != "quiet" ]]; then
+        local wg_bak="${wg_conf}.bak.$(date +%Y%m%d%H%M%S)"
+        if cp -a "$wg_conf" "$wg_bak" && chmod 600 "$wg_bak"; then
+            echo -e "${YELLOW}已备份原 WireGuard 配置至：${wg_bak}${PLAIN}"
+            _wg_prune_backups "$wg_conf" 5
+        fi
+    fi
+
+    local tmp_wg="" nat_block="" _saved_traps=""
+    tmp_wg="$(mktemp /etc/wireguard/.wg0.conf.sync.XXXXXX 2>/dev/null)" || {
+        echo -e "${YELLOW}警告：创建临时文件失败，未能同步更新 ${wg_conf} 底部的 NAT 注释块。${PLAIN}"
+        return 1
+    }
+    chmod 600 "$tmp_wg" 2>/dev/null || true
+    # 保存既有 trap 并在函数结束时恢复，避免覆盖外层调用者的清理钩子（M02）
+    _saved_traps="$(trap -p INT TERM HUP EXIT)"
+    trap "rm -f $(printf '%q' "$tmp_wg")" INT TERM HUP EXIT
+    nat_block="$(emit_wg_nat_comment_block)"
+
+    # 仅替换 NAT 注释块区间（支持成对标记、无 END 标记旧文件及多块自动去重），绝不截断用户后续追加的 [Peer] 等配置
+    NAT_BLOCK="$nat_block" awk '
+        BEGIN { in_nat = 0; replaced = 0 }
+        !in_nat && (/^#---未配置 nftables NAT 伪装---$/ || /^#---已配置nftables NAT 伪装，末节节点可通过本机访问公网---$/) {
+            if (!replaced) {
+                print ENVIRON["NAT_BLOCK"]
+                replaced = 1
+            }
+            in_nat = 1
+            next
+        }
+        in_nat {
+            if (/^#---NAT END---$/) {
+                in_nat = 0
+                next
+            }
+            # 兼容不含 #---NAT END--- 的旧文件：遇到非注释行说明进入用户后续配置段，立即停止跳过并保留该行
+            if ($0 !~ /^#/) {
+                in_nat = 0
+                print
+            }
+            next
+        }
+        { print }
+        END {
+            if (!replaced) {
+                print "#"
+                print ENVIRON["NAT_BLOCK"]
+            }
+        }
+    ' "$wg_conf" > "$tmp_wg"
+
+    # 同目录原子替换，避免中断导致截断（M04）
+    chmod 600 "$tmp_wg"
+    if ! mv -f "$tmp_wg" "$wg_conf"; then
+        rm -f "$tmp_wg"
+        trap - INT TERM HUP EXIT
+        [[ -n "$_saved_traps" ]] && eval "$_saved_traps"
+        return 1
+    fi
+    trap - INT TERM HUP EXIT
+    [[ -n "$_saved_traps" ]] && eval "$_saved_traps"
+    if [[ "$mode" != "quiet" ]]; then
+        echo -e "${GREEN}已安全同步更新 ${wg_conf} 中的 NAT 状态注释块（保留其余全部配置）。${PLAIN}"
+    fi
+}
+
+# 原子重写 wg0.conf（静默 .bak 备份 + 原子 mv 替换 + 同步 NAT 注释块 + wg-quick 语法自检回滚）
+wg_rewrite_conf() {
+    local wg_conf="$1"
+    local src_tmp="$2"
+    [[ -f "$src_tmp" ]] || return 1
+
+    local wg_bak=""
+    if [[ -f "$wg_conf" ]]; then
+        wg_bak="${wg_conf}.bak.$(date +%Y%m%d%H%M%S)"
+        if cp -a "$wg_conf" "$wg_bak" 2>/dev/null && chmod 600 "$wg_bak" 2>/dev/null; then
+            _wg_prune_backups "$wg_conf" 5
+        else
+            wg_bak=""
+        fi
+    fi
+
+    local atomic_tmp="${wg_conf}.new.$$"
+    if ! cp -f "$src_tmp" "$atomic_tmp" || ! chmod 600 "$atomic_tmp" || ! mv -f "$atomic_tmp" "$wg_conf"; then
+        rm -f "$atomic_tmp"
+        return 1
+    fi
+
+    sync_wg_nat_comment_block "$wg_conf" "quiet" || true
+
+    # 若系统存在 wg-quick，执行语法自检；失败则自动回滚至修改前备份（M05）
+    if command -v wg-quick >/dev/null 2>&1; then
+        if ! wg-quick strip wg0 >/dev/null 2>&1; then
+            echo -e "${RED}错误：新配置未通过 wg-quick strip wg0 语法校验，正在自动回滚原配置...${PLAIN}"
+            if [[ -n "$wg_bak" && -f "$wg_bak" ]]; then
+                cp -a "$wg_bak" "$atomic_tmp" 2>/dev/null && chmod 600 "$atomic_tmp" 2>/dev/null && mv -f "$atomic_tmp" "$wg_conf" 2>/dev/null || true
+            fi
+            return 1
+        fi
+    fi
+}
+
+# 4.7.3 功能 3：中心服务端节点手动增加末节 Peer
+wg_peer_add() {
+    local wg_conf="/etc/wireguard/wg0.conf"
+    if [[ ! -f "$wg_conf" ]]; then
+        echo -e "${RED}错误：未检测到 ${wg_conf}，请先执行第 2 项完成中心节点配置。${PLAIN}"
+        return 1
+    fi
+    if ! grep -qE '^#[[:space:]]*本机为.*中心' "$wg_conf"; then
+        echo -e "${RED}错误：当前配置不是中心节点（末节节点不支持多 Peer），请先执行第 2 项完成中心节点配置。${PLAIN}"
+        return 1
+    fi
+
+    local -a exist_pubs=() exist_allows=()
+    local _s _e _d _p _a
+    while IFS=$'\t' read -r _s _e _d _p _a; do
+        [[ -n "$_p" ]] && exist_pubs+=("$_p")
+        [[ -n "$_a" ]] && exist_allows+=("$_a")
+    done < <(wg_collect_peers "$wg_conf")
+    # 自检基数直接统计 [Peer] 行数，避免缺 PublicKey 的手工异常 Peer 导致误判中止（M01）
+    local orig_count=0
+    orig_count="$(grep -cE '^[[:space:]]*\[Peer\][[:space:]]*$' "$wg_conf" || true)"
+
+    local -a new_pubs=() new_allows=() new_descs=()
+    local peer_pub="" peer_allowed="" peer_desc=""
+    local seq="$orig_count"
+    while true; do
+        seq=$((seq + 1))
+
+        # 1. 末节公钥（格式与重复校验）
+        while true; do
+            read_menu_choice "请输入新增末节 ${seq} 公钥 (PublicKey): " peer_pub || return 0
+            if [[ "$peer_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+                local _dup=0 e
+                for e in "${exist_pubs[@]}" "${new_pubs[@]}"; do
+                    [[ "$e" == "$peer_pub" ]] && _dup=1
+                done
+                if [[ $_dup -eq 1 ]]; then
+                    echo -e "${YELLOW}该公钥已存在，请勿重复添加。${PLAIN}"
+                    continue
+                fi
+                break
+            fi
+            echo -e "${RED}对端公钥格式无效：WireGuard 公钥应为 44 位 Base64 字符串（以 = 结尾）。${PLAIN}"
+        done
+
+        # 2. 末节 AllowedIPs（强制手输 + 宽掩码二次确认 + 重复校验）
+        while true; do
+            read_menu_choice "请输入末节 WG 的具体内网地址 AllowedIPs（如 10.1.1.2/32）: " peer_allowed || return 0
+            if [[ -z "$peer_allowed" ]]; then
+                echo -e "${RED}AllowedIPs 不能为空，请输入该末节的 /32 地址（如 10.1.1.2/32）。${PLAIN}"
+                continue
+            fi
+            if ! is_valid_wg_allowed_ips "$peer_allowed"; then
+                echo -e "${RED}格式无效：请输入合法 CIDR（如 10.1.1.2/32），多个网段可用逗号分隔。${PLAIN}"
+                continue
+            fi
+
+            if _wg_allowed_has_wide_prefix "$peer_allowed"; then
+                echo -e "${YELLOW}提示：中心节点的每条 Peer 建议只写该末节的 /32；当前掩码更宽，可能覆盖其他末节并造成路由冲突。${PLAIN}"
+                local _ack=""
+                read_menu_choice "仍要继续？[y/N]: " _ack || _ack="N"
+                case "${_ack,,}" in
+                    y|yes) ;;
+                    *) continue ;;
+                esac
+            fi
+
+            local _d2=0 a
+            for a in "${exist_allows[@]}" "${new_allows[@]}"; do
+                [[ "$a" == "$peer_allowed" ]] && _d2=1
+            done
+            if [[ $_d2 -eq 1 ]]; then
+                echo -e "${YELLOW}该 AllowedIPs 已存在，请勿重复添加。${PLAIN}"
+                continue
+            fi
+            break
+        done
+
+        # 3. 末节描述（过滤制表符等控制字符，避免破坏 TSV 解析）
+        read_menu_choice "请输入该末节描述（如 某地末节，回车默认 末节${seq}）: " peer_desc || peer_desc=""
+        peer_desc="${peer_desc//[$'\t\r\n']/ }"
+        [[ -z "$peer_desc" ]] && peer_desc="末节${seq}"
+
+        new_pubs+=("$peer_pub")
+        new_allows+=("$peer_allowed")
+        new_descs+=("$peer_desc")
+
+        local more=""
+        read_menu_choice "是否继续添加其他末节节点？[y/N]: " more || more="N"
+        case "${more,,}" in
+            y|yes) continue ;;
+            *) break ;;
+        esac
+    done
+
+    local added_count="${#new_pubs[@]}"
+    (( added_count > 0 )) || return 0
+
+    local add_block="" i
+    for i in "${!new_pubs[@]}"; do
+        add_block+=$'#\n'
+        add_block+="#-----------对端 ${new_descs[$i]} 配置-----------"$'\n'
+        add_block+=$'[Peer]\n'
+        add_block+="PublicKey = ${new_pubs[$i]}"$'\n'
+        add_block+="AllowedIPs = ${new_allows[$i]}"$'\n'
+    done
+
+    local tmp_out=""
+    tmp_out="$(mktemp /etc/wireguard/.wg0.conf.add.XXXXXX 2>/dev/null)" || {
+        echo -e "${RED}错误：创建临时文件失败，操作已中止。${PLAIN}"
+        return 1
+    }
+    chmod 600 "$tmp_out" 2>/dev/null || true
+    trap "rm -f $(printf '%q' "$tmp_out")" INT TERM HUP EXIT
+
+    # 将新 Peer 块插入到 NAT 注释块（及其前导 #）之前；若无 NAT 注释块则追加到文件末尾
+    ADD_BLOCK="${add_block%$'\n'}" awk '
+        { lines[NR] = $0 }
+        END {
+            n = NR
+            ins = 0
+            for (i = 1; i <= n; i++) {
+                if (lines[i] ~ /^#---未配置 nftables NAT 伪装---$/ || lines[i] ~ /^#---已配置nftables NAT 伪装/) {
+                    ins = i
+                    if (ins > 1 && lines[ins - 1] ~ /^[[:space:]]*#[[:space:]]*$/) {
+                        ins = ins - 1
+                    }
+                    break
+                }
+            }
+            if (ins > 0) {
+                for (i = 1; i < ins; i++) print lines[i]
+                print ENVIRON["ADD_BLOCK"]
+                for (i = ins; i <= n; i++) print lines[i]
+            } else {
+                for (i = 1; i <= n; i++) print lines[i]
+                print ENVIRON["ADD_BLOCK"]
+            }
+        }
+    ' "$wg_conf" > "$tmp_out"
+
+    # 写入前自检：校验新文件 [Peer] 总数与头注释一致性
+    local new_total=0 expected_total=$((orig_count + added_count))
+    new_total="$(grep -cE '^[[:space:]]*\[Peer\][[:space:]]*$' "$tmp_out" || true)"
+    if (( new_total != expected_total )); then
+        echo -e "${RED}错误：写入前自检失败（预期 ${expected_total} 条 Peer，实际 ${new_total} 条），已取消写入以保护原配置。${PLAIN}"
+        rm -f "$tmp_out"
+        trap - INT TERM HUP EXIT
+        return 1
+    fi
+
+    if ! wg_rewrite_conf "$wg_conf" "$tmp_out"; then
+        echo -e "${RED}错误：写入 ${wg_conf} 失败。${PLAIN}"
+        rm -f "$tmp_out"
+        trap - INT TERM HUP EXIT
+        return 1
+    fi
+
+    rm -f "$tmp_out"
+    trap - INT TERM HUP EXIT
+    echo -e "${GREEN}已添加 ${added_count} 条末节 Peer，当前共 ${new_total} 条${PLAIN}"
+    echo -e "${CYAN}提示：如需立即生效，请执行第 4 项 [启动 / 重载 / 设开机自启]。${PLAIN}"
+}
+
+# 4.7.3 功能 4：中心服务端节点删除指定末节 Peer
+wg_peer_del() {
+    local wg_conf="/etc/wireguard/wg0.conf"
+    if [[ ! -f "$wg_conf" ]]; then
+        echo -e "${RED}错误：未检测到 ${wg_conf}，请先执行第 2 项完成中心节点配置。${PLAIN}"
+        return 1
+    fi
+    if ! grep -qE '^#[[:space:]]*本机为.*中心' "$wg_conf"; then
+        echo -e "${RED}错误：当前配置不是中心节点（末节节点不支持多 Peer），请先执行第 2 项完成中心节点配置。${PLAIN}"
+        return 1
+    fi
+
+    local -a p_starts=() p_ends=() p_descs=() p_pubs=() p_allows=()
+    local _s _e _d _p _a
+    while IFS=$'\t' read -r _s _e _d _p _a; do
+        [[ -n "$_s" ]] || continue
+        p_starts+=("$_s")
+        p_ends+=("$_e")
+        p_descs+=("$_d")
+        p_pubs+=("$_p")
+        p_allows+=("$_a")
+    done < <(wg_collect_peers "$wg_conf")
+
+    local count="${#p_starts[@]}"
+    if (( count == 0 )); then
+        echo -e "${YELLOW}当前没有可删除的末节 Peer${PLAIN}"
+        return 0
+    fi
+
+    echo ""
+    echo -e "${CYAN}当前末节 Peer 列表：${PLAIN}"
+    local i
+    for i in "${!p_starts[@]}"; do
+        echo "  $((i + 1)). ${p_descs[$i]}_${p_allows[$i]}"
+    done
+    echo "  0. 取消"
+
+    local del_idx=""
+    while true; do
+        read_menu_choice "请输入要删除的末节编号 [0-${count}]: " del_idx || return 0
+        if [[ "$del_idx" == "0" ]]; then
+            echo -e "${YELLOW}已取消删除操作。${PLAIN}"
+            return 0
+        fi
+        if [[ "$del_idx" =~ ^[1-9][0-9]*$ ]] && (( del_idx >= 1 && del_idx <= count )); then
+            break
+        fi
+        echo -e "${RED}无效编号，请输入 0-${count} 之间的数字。${PLAIN}"
+    done
+
+    local idx=$((del_idx - 1))
+    local del_start="${p_starts[$idx]}"
+    local del_end="${p_ends[$idx]}"
+    local target_label="${p_descs[$idx]}_${p_allows[$idx]}"
+
+    local tmp_out=""
+    tmp_out="$(mktemp /etc/wireguard/.wg0.conf.del.XXXXXX 2>/dev/null)" || {
+        echo -e "${RED}错误：创建临时文件失败，操作已中止。${PLAIN}"
+        return 1
+    }
+    chmod 600 "$tmp_out" 2>/dev/null || true
+    trap "rm -f $(printf '%q' "$tmp_out")" INT TERM HUP EXIT
+
+    awk -v s="$del_start" -v e="$del_end" '
+        NR < s || NR > e {
+            if ($0 ~ /^[[:space:]]*$/) {
+                if (++blank > 1) next
+            } else {
+                blank = 0
+            }
+            print
+        }
+    ' "$wg_conf" > "$tmp_out"
+
+    local remain_count=0 expected_remain=$((count - 1))
+    remain_count="$(grep -cE '^[[:space:]]*\[Peer\][[:space:]]*$' "$tmp_out" || true)"
+    if (( remain_count != expected_remain )); then
+        echo -e "${RED}错误：写入前自检失败（预期剩余 ${expected_remain} 条 Peer，实际 ${remain_count} 条），已取消写入以保护原配置。${PLAIN}"
+        rm -f "$tmp_out"
+        trap - INT TERM HUP EXIT
+        return 1
+    fi
+
+    if ! wg_rewrite_conf "$wg_conf" "$tmp_out"; then
+        echo -e "${RED}错误：写入 ${wg_conf} 失败。${PLAIN}"
+        rm -f "$tmp_out"
+        trap - INT TERM HUP EXIT
+        return 1
+    fi
+
+    rm -f "$tmp_out"
+    trap - INT TERM HUP EXIT
+    echo -e "${GREEN}已删除 1 条末节 Peer（${target_label}），当前剩余 ${remain_count} 条${PLAIN}"
+    echo -e "${CYAN}提示：如需立即生效，请执行第 4 项 [启动 / 重载 / 设开机自启]。${PLAIN}"
+}
+
 wg_configure_wg0() {
     require_root || return 1
 
@@ -1713,21 +2218,31 @@ wg_configure_wg0() {
     fi
 
     echo ""
-    echo -e "${CYAN}请选择本机 WireGuard 节点角色：${PLAIN}"
+    echo -e "${CYAN}请选择 WireGuard 配置方式：${PLAIN}"
     echo "  1. 末节客户端节点 (含 Endpoint 与 PersistentKeepalive = 25)"
-    echo "  2. 中心服务端节点 (自动开启并持久化 net.ipv4.ip_forward=1，默认纯内网隧道)"
+    echo "  2. 中心服务端节点 (完整配置：自动开启并持久化 net.ipv4.ip_forward=1)"
+    echo "  3. 中心服务端节点（手动增加 peer 末节）"
+    echo "  4. 中心服务端节点（删除指定 peer 末节）"
     echo "  0. 取消返回"
     local wg_role=""
-    read_menu_choice "请输入选项 [0-2]: " wg_role || return 0
+    read_menu_choice "请输入选项 [0-4]: " wg_role || return 0
 
     case "$wg_role" in
         1|2) ;;
+        3)
+            wg_peer_add
+            return $?
+            ;;
+        4)
+            wg_peer_del
+            return $?
+            ;;
         0)
             echo -e "${YELLOW}已取消配置。${PLAIN}"
             return 0
             ;;
         *)
-            echo -e "${RED}无效输入，操作已取消。${PLAIN}"
+            echo -e "${RED}无效输入，请输入 0-4 之间的数字，操作已取消。${PLAIN}"
             return 1
             ;;
     esac
@@ -1768,40 +2283,105 @@ wg_configure_wg0() {
         echo -e "${RED}输入无效：请填写合法的 IPv4/掩码 地址（例如 10.1.1.2/32 或 10.1.1.1/24）。${PLAIN}"
     done
 
-    # 4. 对端公钥（严格校验 44 位 Base64）
-    local peer_pub=""
-    while true; do
-        read_menu_choice "请输入对端公钥 (PublicKey): " peer_pub || return 0
-        if [[ "$peer_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
-            break
-        fi
-        echo -e "${RED}对端公钥格式无效：WireGuard 公钥应为 44 位 Base64 字符串（以 = 结尾），请重新输入。${PLAIN}"
-    done
+    local -a peer_pubs=() peer_allows=() peer_descs=()
+    local peer_pub="" peer_allowed="" PEER_DESC="" peer_endpoint=""
 
-    # 5. 对端允许网段 AllowedIPs
-    local peer_allowed=""
-    while true; do
-        read_menu_choice "请输入对端 WG 内网地址的所属网段 AllowedIPs（如 10.1.1.0/24）: " peer_allowed || return 0
-        if [[ -n "$peer_allowed" ]]; then
-            break
-        fi
-        echo -e "${RED}AllowedIPs 不能为空，请重新输入。${PLAIN}"
-    done
-
-    # 6. 对端描述（末节与中心节点均询问，留空默认“对端节点”）
-    local PEER_DESC=""
-    read_menu_choice "请输入对端 描述（如 某某中心 或 某某末节）：" PEER_DESC || return 0
-    [[ -z "$PEER_DESC" ]] && PEER_DESC="对端节点"
-
-    # 7. 若为末节客户端节点，输入对端公网 IP:端口（支持 IPv4:端口、域名:端口、[IPv6]:端口）
-    local peer_endpoint=""
     if [[ "$wg_role" == "1" ]]; then
+        # ---------- 末节客户端：单 Peer（对端为中心节点，AllowedIPs 自动推导 /24） ----------
+        while true; do
+            read_menu_choice "请输入对端公钥 (PublicKey): " peer_pub || return 0
+            if [[ "$peer_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+                break
+            fi
+            echo -e "${RED}对端公钥格式无效：WireGuard 公钥应为 44 位 Base64 字符串（以 = 结尾），请重新输入。${PLAIN}"
+        done
+
+        local local_ip="${local_addr%%/*}"
+        local default_allowed_ips="${local_ip%.*}.0/24"
+        while true; do
+            read_menu_choice "请输入对端 WG 内网地址的所属网段 AllowedIPs（默认 ${default_allowed_ips}，回车默认）：" peer_allowed || return 0
+            [[ -z "$peer_allowed" ]] && peer_allowed="$default_allowed_ips"
+            if is_valid_wg_allowed_ips "$peer_allowed"; then
+                break
+            fi
+            echo -e "${RED}AllowedIPs 格式无效：请输入合法的 CIDR 网段（例如 ${default_allowed_ips}、10.2.0.0/16 或 0.0.0.0/0，多个网段可用逗号分隔）。${PLAIN}"
+        done
+
+        read_menu_choice "请输入对端 描述（如 某某中心 或 某某末节）：" PEER_DESC || return 0
+        PEER_DESC="${PEER_DESC//[$'\t\r\n']/ }"
+        [[ -z "$PEER_DESC" ]] && PEER_DESC="对端节点"
+
         while true; do
             read_menu_choice "请输入对端公网IP及端口 Endpoint (如 1.2.3.4:56666): " peer_endpoint || return 0
             if [[ "$peer_endpoint" =~ ^([^:[:space:]]+|\[[^][:space:]]+\]):([1-9][0-9]*)$ ]] && (( BASH_REMATCH[2] >= 1 && BASH_REMATCH[2] <= 65535 )); then
                 break
             fi
             echo -e "${RED}Endpoint 格式无效，请输入合法的 IP:端口 或 [IPv6]:端口（端口 1~65535）。${PLAIN}"
+        done
+    else
+        # ---------- 中心服务端：循环录入 1~N 个末节 Peer（AllowedIPs 强制手输） ----------
+        local seq=0
+        while true; do
+            seq=$((seq + 1))
+
+            while true; do
+                read_menu_choice "请输入末节 ${seq} 公钥 (PublicKey): " peer_pub || return 0
+                if [[ "$peer_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+                    local _dup=0 e
+                    for e in "${peer_pubs[@]}"; do [[ "$e" == "$peer_pub" ]] && _dup=1; done
+                    if [[ $_dup -eq 1 ]]; then
+                        echo -e "${YELLOW}该公钥已录入过，请勿重复添加。${PLAIN}"
+                        continue
+                    fi
+                    break
+                fi
+                echo -e "${RED}对端公钥格式无效：WireGuard 公钥应为 44 位 Base64 字符串（以 = 结尾）。${PLAIN}"
+            done
+
+            while true; do
+                read_menu_choice "请输入末节 WG 的具体内网地址 AllowedIPs（如 10.1.1.2/32）: " peer_allowed || return 0
+                if [[ -z "$peer_allowed" ]]; then
+                    echo -e "${RED}AllowedIPs 不能为空，请输入该末节的 /32 地址（如 10.1.1.2/32）。${PLAIN}"
+                    continue
+                fi
+                if ! is_valid_wg_allowed_ips "$peer_allowed"; then
+                    echo -e "${RED}格式无效：请输入合法 CIDR（如 10.1.1.2/32），多个网段可用逗号分隔。${PLAIN}"
+                    continue
+                fi
+
+                if _wg_allowed_has_wide_prefix "$peer_allowed"; then
+                    echo -e "${YELLOW}提示：中心节点的每条 Peer 建议只写该末节的 /32；当前掩码更宽，可能覆盖其他末节并造成路由冲突。${PLAIN}"
+                    local _ack=""
+                    read_menu_choice "仍要继续？[y/N]: " _ack || _ack="N"
+                    case "${_ack,,}" in
+                        y|yes) ;;
+                        *) continue ;;
+                    esac
+                fi
+
+                local _d2=0 a
+                for a in "${peer_allows[@]}"; do [[ "$a" == "$peer_allowed" ]] && _d2=1; done
+                if [[ $_d2 -eq 1 ]]; then
+                    echo -e "${YELLOW}该 AllowedIPs 已录入过，请勿重复添加。${PLAIN}"
+                    continue
+                fi
+                break
+            done
+
+            read_menu_choice "请输入该末节描述（如 某地末节，回车默认 末节${seq}）: " PEER_DESC || PEER_DESC=""
+            PEER_DESC="${PEER_DESC//[$'\t\r\n']/ }"
+            [[ -z "$PEER_DESC" ]] && PEER_DESC="末节${seq}"
+
+            peer_pubs+=("$peer_pub")
+            peer_allows+=("$peer_allowed")
+            peer_descs+=("$PEER_DESC")
+
+            local more=""
+            read_menu_choice "是否继续添加其他末节节点？[y/N]: " more || more="N"
+            case "${more,,}" in
+                y|yes) continue ;;
+                *) break ;;
+            esac
         done
     fi
 
@@ -1813,10 +2393,18 @@ wg_configure_wg0() {
     local wg_conf="/etc/wireguard/wg0.conf"
     if [[ -f "$wg_conf" ]]; then
         local wg_bak="${wg_conf}.bak.$(date +%Y%m%d%H%M%S)"
-        if cp -a "$wg_conf" "$wg_bak" && chmod 600 "$wg_bak"; then
-            echo -e "${YELLOW}已备份原 WireGuard 配置至：${wg_bak}${PLAIN}"
+        if [[ "$wg_role" == "1" ]]; then
+            if cp -a "$wg_conf" "$wg_bak" && chmod 600 "$wg_bak"; then
+                echo -e "${YELLOW}已备份原 WireGuard 配置至：${wg_bak}${PLAIN}"
+                _wg_prune_backups "$wg_conf" 5
+            else
+                echo -e "${RED}警告：备份原配置 ${wg_conf} 失败，请留意磁盘空间或权限。${PLAIN}"
+            fi
         else
-            echo -e "${RED}警告：备份原配置 ${wg_conf} 失败，请留意磁盘空间或权限。${PLAIN}"
+            # 中心节点静默备份，成功信息不输出备份路径
+            if cp -a "$wg_conf" "$wg_bak" 2>/dev/null && chmod 600 "$wg_bak" 2>/dev/null; then
+                _wg_prune_backups "$wg_conf" 5
+            fi
         fi
     fi
 
@@ -1842,6 +2430,8 @@ PersistentKeepalive = 25
 EOF
             emit_wg_nat_comment_block
         } > "$wg_conf"
+        chmod 600 "$wg_conf"
+        echo -e "${GREEN}已生成配置文件 ${wg_conf} 并设置权限为 600。${PLAIN}"
     else
         {
             cat <<EOF
@@ -1853,22 +2443,23 @@ EOF
 Address = ${local_addr}
 ListenPort = ${listen_port}
 PrivateKey = ${local_priv}
-#
-#-----------对端 ${PEER_DESC} 配置-----------
-[Peer]
-PublicKey = ${peer_pub}
-AllowedIPs = ${peer_allowed}
-#
 EOF
+            local i
+            for i in "${!peer_pubs[@]}"; do
+                cat <<EOF
+#
+#-----------对端 ${peer_descs[$i]} 配置-----------
+[Peer]
+PublicKey = ${peer_pubs[$i]}
+AllowedIPs = ${peer_allows[$i]}
+EOF
+            done
+            echo "#"
             emit_wg_nat_comment_block
         } > "$wg_conf"
-    fi
+        chmod 600 "$wg_conf"
 
-    chmod 600 "$wg_conf"
-    echo -e "${GREEN}已生成配置文件 ${wg_conf} 并设置权限为 600。${PLAIN}"
-
-    if [[ "$wg_role" == "2" ]]; then
-        echo -e "${CYAN}中心服务端节点：正在开启并持久化 net.ipv4.ip_forward=1（默认纯内网隧道模式）...${PLAIN}"
+        echo -e "${CYAN}中心服务端节点：正在开启并持久化 net.ipv4.ip_forward=1...${PLAIN}"
         mkdir -p /etc/sysctl.d
         echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-wireguard.conf
         if sysctl -p /etc/sysctl.d/99-wireguard.conf; then
@@ -1876,6 +2467,7 @@ EOF
         else
             echo -e "${YELLOW}警告：sysctl -p /etc/sysctl.d/99-wireguard.conf 执行异常，请手动核查。${PLAIN}"
         fi
+        echo -e "${GREEN}中心节点及 ${#peer_pubs[@]} 条末节peer 已配置完成${PLAIN}"
         echo -e "${CYAN}提示：若后续需要让末节节点经本机访问公网，请在 WireGuard 菜单中选择第 6 项配置 nftables NAT 伪装。${PLAIN}"
     fi
 }
@@ -1949,7 +2541,7 @@ wg_view_config() {
 
     local wg_conf="/etc/wireguard/wg0.conf"
     if [[ ! -f "$wg_conf" ]]; then
-        echo -e "${RED}错误：配置文件 ${wg_conf} 尚未生成，请先执行 [3. 交互式配置 / 更新 /etc/wireguard/wg0.conf]。${PLAIN}"
+        echo -e "${RED}错误：配置文件 ${wg_conf} 尚未生成，请先执行 [3. 交互式一键配置/更新]。${PLAIN}"
         return 1
     fi
 
@@ -1967,7 +2559,7 @@ wg_view_config() {
             pre_bak=""
         fi
     fi
-    [[ -n "$pre_bak" ]] && trap "rm -f $(printf '%q' "$pre_bak")" INT TERM HUP
+    [[ -n "$pre_bak" ]] && trap "rm -f $(printf '%q' "$pre_bak")" INT TERM HUP EXIT
 
     nano "$wg_conf"
     chmod 600 "$wg_conf" 2>/dev/null || true
@@ -1977,6 +2569,7 @@ wg_view_config() {
             local saved_bak="${wg_conf}.bak.$(date +%Y%m%d%H%M%S)"
             if cp -a "$pre_bak" "$saved_bak" && chmod 600 "$saved_bak"; then
                 echo -e "${YELLOW}检测到配置已修改，编辑前原文件已备份至：${saved_bak}${PLAIN}"
+                _wg_prune_backups "$wg_conf" 5
             fi
             if command -v wg-quick >/dev/null 2>&1; then
                 if wg-quick strip wg0 >/dev/null 2>&1; then
@@ -1989,18 +2582,80 @@ wg_view_config() {
         fi
         rm -f "$pre_bak"
     fi
-    trap - INT TERM HUP
+    trap - INT TERM HUP EXIT
 }
 
 wg_configure_nat() {
     require_root || return 1
 
-    if ! command -v nft >/dev/null 2>&1; then
+    local wg_conf="/etc/wireguard/wg0.conf"
+    local nat_file="/etc/nftables.d/wg_nat.nft"
+    local has_nft=0
+    command -v nft >/dev/null 2>&1 && has_nft=1
+
+    # 综合检测专属持久化文件、内核专属表及 wg0.conf 注释块，实现状态自适应“开启 / 删除”双向切换
+    local has_nat_file=0 has_nat_table=0 has_nat_comment=0
+    [[ -s "$nat_file" ]] && has_nat_file=1
+    if (( has_nft )) && nft list table inet wg_nat >/dev/null 2>&1; then
+        has_nat_table=1
+    fi
+    [[ -f "$wg_conf" ]] && grep -q '^#---已配置nftables NAT 伪装' "$wg_conf" && has_nat_comment=1
+
+    # 情况 B1：仅残留 wg0.conf 注释（无实际持久化文件与内核表）-> 询问清理注释并继续配置（N02）
+    if (( !has_nat_file && !has_nat_table && has_nat_comment )); then
+        local stale_confirm=""
+        read_menu_choice "检测到 ${wg_conf} 残留已配置 NAT 注释（当前无实际 nftables NAT 规则），是否清理注释后重新配置？[y/N]: " stale_confirm || stale_confirm="N"
+        case "${stale_confirm,,}" in
+            y|yes)
+                sync_wg_nat_comment_block "$wg_conf"
+                ;;
+            *)
+                echo -e "${YELLOW}已取消操作。${PLAIN}"
+                return 0
+                ;;
+        esac
+    # 情况 B2：检测到存在实际持久化文件或内核表 -> 询问并精准删除（零影响其他 nftables 规则）
+    elif (( has_nat_file || has_nat_table )); then
+        local del_confirm=""
+        read_menu_choice "检测到当前已配置 nftables NAT 伪装，是否删除？[y/N]: " del_confirm || del_confirm="N"
+        case "${del_confirm,,}" in
+            y|yes) ;;
+            *)
+                echo -e "${YELLOW}已取消删除操作。${PLAIN}"
+                return 0
+                ;;
+        esac
+
+        # 1. 仅删除 WG NAT 专属持久化文件，严禁触碰目录内其他 .nft 文件或 /etc/nftables.conf
+        if [[ -e "$nat_file" ]]; then
+            if ! rm -f "$nat_file"; then
+                echo -e "${RED}删除 ${nat_file} 失败，请检查文件权限。${PLAIN}"
+                return 1
+            fi
+        fi
+
+        # 2. 仅从内核精准卸载 WG 专属表 inet wg_nat，严禁执行 nft flush ruleset 或重启清空其他业务表
+        if (( has_nft )) && nft list table inet wg_nat >/dev/null 2>&1; then
+            if ! nft delete table inet wg_nat; then
+                echo -e "${RED}从内核卸载表 inet wg_nat 失败，请手动检查 nftables 状态。${PLAIN}"
+                return 1
+            fi
+        fi
+
+        # 3. 同步恢复 /etc/wireguard/wg0.conf 底部 NAT 状态注释块为未配置
+        if [[ -f "$wg_conf" ]]; then
+            sync_wg_nat_comment_block "$wg_conf"
+        fi
+
+        echo -e "${GREEN}已成功删除 nftables NAT 伪装${PLAIN}"
+        return 0
+    fi
+
+    # 情况 A：检测到当前未配置 WG 的 nftables NAT 伪装 -> 先校验 nft 可用再执行添加并持久化（N05）
+    if (( !has_nft )); then
         echo -e "${YELLOW}未检测到 nft 命令，请先执行 [3.2 安装并配置 nftables 端口转发] 后再配置 NAT。${PLAIN}"
         return 1
     fi
-
-    local wg_conf="/etc/wireguard/wg0.conf"
     if [[ -f "$wg_conf" ]] && grep -qE '^#[[:space:]]*本机为.*末节' "$wg_conf"; then
         echo -e "${YELLOW}提示：检测到当前 ${wg_conf} 标注为“末节”节点，nftables NAT 伪装通常仅用于“中心”节点。${PLAIN}"
         local role_confirm=""
@@ -2014,14 +2669,25 @@ wg_configure_nat() {
         esac
     fi
 
+    # 优先从 wg0.conf 本端 Address 推导默认 /24 网段，否则默认 10.1.1.0/24
+    local default_nat_subnet="10.1.1.0/24"
+    if [[ -f "$wg_conf" ]]; then
+        local detected_addr=""
+        detected_addr="$(awk -F'=' '/^[[:space:]]*Address[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); split($2, a, ","); print a[1]; exit}' "$wg_conf" 2>/dev/null)"
+        if is_valid_ipv4_cidr "$detected_addr"; then
+            local detected_ip="${detected_addr%%/*}"
+            default_nat_subnet="${detected_ip%.*}.0/24"
+        fi
+    fi
+
     local wg_subnet=""
     while true; do
-        read_menu_choice "请输入需要做 NAT 伪装的 WG 内网网段（默认 10.1.1.0/24）: " wg_subnet || return 0
-        [[ -z "$wg_subnet" ]] && wg_subnet="10.1.1.0/24"
+        read_menu_choice "请输入需要做 NAT 伪装的 WG 内网网段（默认 ${default_nat_subnet}）: " wg_subnet || return 0
+        [[ -z "$wg_subnet" ]] && wg_subnet="$default_nat_subnet"
         if is_valid_ipv4_cidr "$wg_subnet"; then
             break
         fi
-        echo -e "${RED}网段格式无效：请输入合法的 IPv4/掩码（例如 10.1.1.0/24）。${PLAIN}"
+        echo -e "${RED}网段格式无效：请输入合法的 IPv4/掩码（例如 ${default_nat_subnet}）。${PLAIN}"
     done
 
     # 确保内核 IPv4 转发已开启并持久化（防止跳过第 3 项直接配置 NAT 时转发未开启）
@@ -2041,7 +2707,6 @@ wg_configure_nat() {
         return 1
     }
 
-    local nat_file="/etc/nftables.d/wg_nat.nft"
     cat > "$nat_file" <<EOF
 # Managed by debian12menu.sh - WireGuard Server NAT
 table inet wg_nat
@@ -2055,62 +2720,21 @@ table inet wg_nat {
 }
 EOF
 
-    ensure_nftables_main_conf || return 1
-    if ! nft -c -f /etc/nftables.conf || ! nft -f /etc/nftables.conf; then
-        echo -e "${RED}WireGuard NAT 规则校验或加载失败，请检查 /etc/nftables.conf 与 ${nat_file}。${PLAIN}"
+    ensure_nftables_main_conf || { rm -f "$nat_file"; return 1; }
+    # 仅校验并加载 WG 专属规则文件（严禁全量重载 /etc/nftables.conf 中可能含 flush ruleset 的指令以免中断其他表）
+    if ! nft -c -f "$nat_file" || ! nft -f "$nat_file"; then
+        rm -f "$nat_file"
+        echo -e "${RED}WireGuard NAT 规则校验或加载失败，已清理异常规则文件 ${nat_file}。${PLAIN}"
         return 1
+    fi
+    if ! nft -c -f /etc/nftables.conf >/dev/null 2>&1; then
+        echo -e "${YELLOW}警告：table inet wg_nat 已即时生效，但 /etc/nftables.conf 存在语法警告，请人工核查开机持久化配置。${PLAIN}"
     fi
 
     echo -e "${GREEN}已成功配置并持久化 WireGuard nftables NAT (${nat_file})。${PLAIN}"
 
     if [[ -f "$wg_conf" ]]; then
-        local wg_bak="${wg_conf}.bak.$(date +%Y%m%d%H%M%S)"
-        if cp -a "$wg_conf" "$wg_bak" && chmod 600 "$wg_bak"; then
-            echo -e "${YELLOW}已备份原 WireGuard 配置至：${wg_bak}${PLAIN}"
-        fi
-
-        local tmp_wg nat_block
-        tmp_wg="$(mktemp)" || {
-            echo -e "${YELLOW}警告：创建临时文件失败，未能同步更新 ${wg_conf} 底部的 NAT 注释块。${PLAIN}"
-            return 0
-        }
-        nat_block="$(emit_wg_nat_comment_block)"
-
-        # 仅替换 NAT 注释块区间（支持成对标记、无 END 标记旧文件及多块自动去重），绝不截断用户后续追加的 [Peer] 等配置
-        NAT_BLOCK="$nat_block" awk '
-            BEGIN { in_nat = 0; replaced = 0 }
-            !in_nat && (/^#---未配置 nftables NAT 伪装---$/ || /^#---已配置nftables NAT 伪装，末节节点可通过本机访问公网---$/) {
-                if (!replaced) {
-                    print ENVIRON["NAT_BLOCK"]
-                    replaced = 1
-                }
-                in_nat = 1
-                next
-            }
-            in_nat {
-                if (/^#---NAT END---$/) {
-                    in_nat = 0
-                    next
-                }
-                # 兼容不含 #---NAT END--- 的旧文件：遇到非注释行说明进入用户后续配置段，立即停止跳过并保留该行
-                if ($0 !~ /^#/) {
-                    in_nat = 0
-                    print
-                }
-                next
-            }
-            { print }
-            END {
-                if (!replaced) {
-                    print "#"
-                    print ENVIRON["NAT_BLOCK"]
-                }
-            }
-        ' "$wg_conf" > "$tmp_wg"
-        cat "$tmp_wg" > "$wg_conf"
-        chmod 600 "$wg_conf"
-        rm -f "$tmp_wg"
-        echo -e "${GREEN}已安全同步更新 ${wg_conf} 中的 NAT 状态注释块（保留其余全部配置）。${PLAIN}"
+        sync_wg_nat_comment_block "$wg_conf"
     else
         echo -e "${YELLOW}提示：当前尚未生成 ${wg_conf}，NAT 规则已生效持久化；生成配置后可再次运行本项以同步注释。${PLAIN}"
     fi
@@ -2125,10 +2749,10 @@ software_wireguard() {
         echo -e "${CYAN}========================================${PLAIN}"
         echo "  1. 安装 WireGuard"
         echo "  2. 生成一对新的公钥/私钥"
-        echo "  3. 交互式配置 / 更新 /etc/wireguard/wg0.conf"
+        echo "  3. 交互式一键配置/更新"
         echo "  4. 启动 / 重载 / 设开机自启"
         echo "  5. 查看 WG配置(nano /etc/wireguard/wg0.conf)"
-        echo "  6. 为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)"
+        echo "  6. 配置 nftables NAT 伪装 (客户端经中心节点可访问公网)"
         echo "----------------------------------------"
         echo "  0. 返回上一级"
         echo -e "${CYAN}========================================${PLAIN}"
@@ -2145,7 +2769,7 @@ software_wireguard() {
                 pause_and_continue
                 ;;
             3)
-                run_or_preview "4.7.3 交互式配置 /etc/wireguard/wg0.conf" wg_configure_wg0
+                run_or_preview "4.7.3 交互式一键配置/更新" wg_configure_wg0
                 pause_and_continue
                 ;;
             4)
@@ -2157,7 +2781,7 @@ software_wireguard() {
                 pause_and_continue
                 ;;
             6)
-                run_or_preview "4.7.6 为中心节点配置 nftables NAT 伪装 (MASQUERADE，供客户端经本机访问公网)" wg_configure_nat
+                run_or_preview "4.7.6 配置 nftables NAT 伪装 (客户端经中心节点可访问公网)" wg_configure_nat
                 pause_and_continue
                 ;;
             0)
