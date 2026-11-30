@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.3.1"
+SCRIPT_VERSION="1.3.2"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -1832,7 +1832,7 @@ _wg_prune_backups() {
     local f=""
     while IFS= read -r f; do
         [[ -n "$f" ]] && baks+=("$f")
-    done < <(ls -1t "${wg_conf}.bak."* 2>/dev/null || true)
+    done < <(ls -1t "${wg_conf}".bak.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9] 2>/dev/null || true)
     if (( ${#baks[@]} > keep )); then
         local idx
         for (( idx = keep; idx < ${#baks[@]}; idx++ )); do
@@ -1925,7 +1925,8 @@ wg_rewrite_conf() {
         if cp -a "$wg_conf" "$wg_bak" 2>/dev/null && chmod 600 "$wg_bak" 2>/dev/null; then
             _wg_prune_backups "$wg_conf" 5
         else
-            wg_bak=""
+            echo -e "${RED}错误：备份原配置 ${wg_conf} 失败，为保证安全回滚已中止写入。${PLAIN}"
+            return 1
         fi
     fi
 
@@ -1961,9 +1962,10 @@ wg_peer_add() {
         return 1
     fi
 
-    local -a exist_pubs=() exist_allows=()
+    local -a exist_pubs=() exist_allows=() exist_descs=()
     local _s _e _d _p _a
     while IFS=$'\t' read -r _s _e _d _p _a; do
+        [[ -n "$_d" ]] && exist_descs+=("$_d")
         [[ -n "$_p" ]] && exist_pubs+=("$_p")
         [[ -n "$_a" ]] && exist_allows+=("$_a")
     done < <(wg_collect_peers "$wg_conf")
@@ -1972,14 +1974,31 @@ wg_peer_add() {
     orig_count="$(grep -cE '^[[:space:]]*\[Peer\][[:space:]]*$' "$wg_conf" || true)"
 
     local -a new_pubs=() new_allows=() new_descs=()
-    local peer_pub="" peer_allowed="" peer_desc=""
-    local seq="$orig_count"
+    local peer_pub="" peer_allowed="" PEER_LABEL=""
+    local peer_idx="$orig_count"
     while true; do
-        seq=$((seq + 1))
+        peer_idx=$((peer_idx + 1))
+        # 生成默认标签时自动避让已存在的同名备注（R01）
+        local _desc_hit=1 _ed=""
+        while (( _desc_hit )); do
+            _desc_hit=0
+            for _ed in "${exist_descs[@]}" "${new_descs[@]}"; do
+                if [[ "$_ed" == "末节${peer_idx}" ]]; then
+                    _desc_hit=1
+                    peer_idx=$((peer_idx + 1))
+                    break
+                fi
+            done
+        done
 
-        # 1. 末节公钥（格式与重复校验）
+        # 1. 先输入末节描述（留空自动递增 末节N，并过滤制表符等控制字符）
+        read_menu_choice "请输入该末节描述（如 某地末节，回车默认 末节${peer_idx}）: " PEER_LABEL || return 0
+        PEER_LABEL="${PEER_LABEL//[$'\t\r\n']/ }"
+        [[ -z "$PEER_LABEL" ]] && PEER_LABEL="末节${peer_idx}"
+
+        # 2. 末节公钥（动态代入 PEER_LABEL，含格式与重复校验）
         while true; do
-            read_menu_choice "请输入新增末节 ${seq} 公钥 (PublicKey): " peer_pub || return 0
+            read_menu_choice "请输入新增末节 ${PEER_LABEL} 的公钥 (PublicKey): " peer_pub || return 0
             if [[ "$peer_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
                 local _dup=0 e
                 for e in "${exist_pubs[@]}" "${new_pubs[@]}"; do
@@ -1994,9 +2013,9 @@ wg_peer_add() {
             echo -e "${RED}对端公钥格式无效：WireGuard 公钥应为 44 位 Base64 字符串（以 = 结尾）。${PLAIN}"
         done
 
-        # 2. 末节 AllowedIPs（强制手输 + 宽掩码二次确认 + 重复校验）
+        # 3. 末节 AllowedIPs（动态代入 PEER_LABEL，强制手输 + 宽掩码二次确认 + 重复校验）
         while true; do
-            read_menu_choice "请输入末节 WG 的具体内网地址 AllowedIPs（如 10.1.1.2/32）: " peer_allowed || return 0
+            read_menu_choice "请输入新增末节 ${PEER_LABEL} 的WG内网地址 AllowedIPs（如 10.1.1.2/32）: " peer_allowed || return 0
             if [[ -z "$peer_allowed" ]]; then
                 echo -e "${RED}AllowedIPs 不能为空，请输入该末节的 /32 地址（如 10.1.1.2/32）。${PLAIN}"
                 continue
@@ -2027,14 +2046,9 @@ wg_peer_add() {
             break
         done
 
-        # 3. 末节描述（过滤制表符等控制字符，避免破坏 TSV 解析）
-        read_menu_choice "请输入该末节描述（如 某地末节，回车默认 末节${seq}）: " peer_desc || peer_desc=""
-        peer_desc="${peer_desc//[$'\t\r\n']/ }"
-        [[ -z "$peer_desc" ]] && peer_desc="末节${seq}"
-
         new_pubs+=("$peer_pub")
         new_allows+=("$peer_allowed")
-        new_descs+=("$peer_desc")
+        new_descs+=("$PEER_LABEL")
 
         local more=""
         read_menu_choice "是否继续添加其他末节节点？[y/N]: " more || more="N"
@@ -2176,13 +2190,11 @@ wg_peer_del() {
     chmod 600 "$tmp_out" 2>/dev/null || true
     trap "rm -f $(printf '%q' "$tmp_out")" INT TERM HUP EXIT
 
+    # 仅在删除点恰好拼接出连续空行时合并，不改动文件其余位置的排版（P01）
     awk -v s="$del_start" -v e="$del_end" '
         NR < s || NR > e {
-            if ($0 ~ /^[[:space:]]*$/) {
-                if (++blank > 1) next
-            } else {
-                blank = 0
-            }
+            if (NR == e + 1 && prev_blank && $0 ~ /^[[:space:]]*$/) next
+            prev_blank = ($0 ~ /^[[:space:]]*$/)
             print
         }
     ' "$wg_conf" > "$tmp_out"
@@ -2287,19 +2299,26 @@ wg_configure_wg0() {
     local peer_pub="" peer_allowed="" PEER_DESC="" peer_endpoint=""
 
     if [[ "$wg_role" == "1" ]]; then
-        # ---------- 末节客户端：单 Peer（对端为中心节点，AllowedIPs 自动推导 /24） ----------
+        # ---------- 末节客户端：单 Peer（对端可以是中心，也可以是另一个末节），与中心分支统一为“描述优先” ----------
+        # 1. 先输描述（默认 "peer"，过滤制表符/换行）
+        read_menu_choice "请输入对端 描述（如 某某中心 或 某某末节，回车默认 peer）：" PEER_DESC || return 0
+        PEER_DESC="${PEER_DESC//[$'\t\r\n']/ }"
+        [[ -z "$PEER_DESC" ]] && PEER_DESC="peer"
+
+        # 2. 公钥（动态代入描述）
         while true; do
-            read_menu_choice "请输入对端公钥 (PublicKey): " peer_pub || return 0
+            read_menu_choice "请输入 ${PEER_DESC} 的公钥 (PublicKey): " peer_pub || return 0
             if [[ "$peer_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
                 break
             fi
             echo -e "${RED}对端公钥格式无效：WireGuard 公钥应为 44 位 Base64 字符串（以 = 结尾），请重新输入。${PLAIN}"
         done
 
+        # 3. AllowedIPs（动态代入描述；保留按本端地址前三位推导 /24 的默认值）
         local local_ip="${local_addr%%/*}"
         local default_allowed_ips="${local_ip%.*}.0/24"
         while true; do
-            read_menu_choice "请输入对端 WG 内网地址的所属网段 AllowedIPs（默认 ${default_allowed_ips}，回车默认）：" peer_allowed || return 0
+            read_menu_choice "请输入 ${PEER_DESC} 的所属 WG 网段 AllowedIPs（默认 ${default_allowed_ips}，回车默认）：" peer_allowed || return 0
             [[ -z "$peer_allowed" ]] && peer_allowed="$default_allowed_ips"
             if is_valid_wg_allowed_ips "$peer_allowed"; then
                 break
@@ -2307,25 +2326,28 @@ wg_configure_wg0() {
             echo -e "${RED}AllowedIPs 格式无效：请输入合法的 CIDR 网段（例如 ${default_allowed_ips}、10.2.0.0/16 或 0.0.0.0/0，多个网段可用逗号分隔）。${PLAIN}"
         done
 
-        read_menu_choice "请输入对端 描述（如 某某中心 或 某某末节）：" PEER_DESC || return 0
-        PEER_DESC="${PEER_DESC//[$'\t\r\n']/ }"
-        [[ -z "$PEER_DESC" ]] && PEER_DESC="对端节点"
-
+        # 4. Endpoint（动态代入描述）
         while true; do
-            read_menu_choice "请输入对端公网IP及端口 Endpoint (如 1.2.3.4:56666): " peer_endpoint || return 0
+            read_menu_choice "请输入 ${PEER_DESC} 的公网IP及端口 Endpoint (如 1.2.3.4:56666): " peer_endpoint || return 0
             if [[ "$peer_endpoint" =~ ^([^:[:space:]]+|\[[^][:space:]]+\]):([1-9][0-9]*)$ ]] && (( BASH_REMATCH[2] >= 1 && BASH_REMATCH[2] <= 65535 )); then
                 break
             fi
             echo -e "${RED}Endpoint 格式无效，请输入合法的 IP:端口 或 [IPv6]:端口（端口 1~65535）。${PLAIN}"
         done
     else
-        # ---------- 中心服务端：循环录入 1~N 个末节 Peer（AllowedIPs 强制手输） ----------
-        local seq=0
+        # ---------- 中心服务端：循环录入 1~N 个末节 Peer（先输描述并动态代入后续提示语） ----------
+        local peer_idx=0 PEER_LABEL=""
         while true; do
-            seq=$((seq + 1))
+            peer_idx=$((peer_idx + 1))
 
+            # 1. 先输入末节描述（留空默认 末节N）
+            read_menu_choice "请输入该末节描述（如 某地末节，回车默认 末节${peer_idx}）: " PEER_LABEL || return 0
+            PEER_LABEL="${PEER_LABEL//[$'\t\r\n']/ }"
+            [[ -z "$PEER_LABEL" ]] && PEER_LABEL="末节${peer_idx}"
+
+            # 2. 动态提示输入公钥
             while true; do
-                read_menu_choice "请输入末节 ${seq} 公钥 (PublicKey): " peer_pub || return 0
+                read_menu_choice "请输入新增末节 ${PEER_LABEL} 的公钥 (PublicKey): " peer_pub || return 0
                 if [[ "$peer_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
                     local _dup=0 e
                     for e in "${peer_pubs[@]}"; do [[ "$e" == "$peer_pub" ]] && _dup=1; done
@@ -2338,8 +2360,9 @@ wg_configure_wg0() {
                 echo -e "${RED}对端公钥格式无效：WireGuard 公钥应为 44 位 Base64 字符串（以 = 结尾）。${PLAIN}"
             done
 
+            # 3. 动态提示输入具体内网地址 AllowedIPs
             while true; do
-                read_menu_choice "请输入末节 WG 的具体内网地址 AllowedIPs（如 10.1.1.2/32）: " peer_allowed || return 0
+                read_menu_choice "请输入新增末节 ${PEER_LABEL} 的WG内网地址 AllowedIPs（如 10.1.1.2/32）: " peer_allowed || return 0
                 if [[ -z "$peer_allowed" ]]; then
                     echo -e "${RED}AllowedIPs 不能为空，请输入该末节的 /32 地址（如 10.1.1.2/32）。${PLAIN}"
                     continue
@@ -2368,13 +2391,9 @@ wg_configure_wg0() {
                 break
             done
 
-            read_menu_choice "请输入该末节描述（如 某地末节，回车默认 末节${seq}）: " PEER_DESC || PEER_DESC=""
-            PEER_DESC="${PEER_DESC//[$'\t\r\n']/ }"
-            [[ -z "$PEER_DESC" ]] && PEER_DESC="末节${seq}"
-
             peer_pubs+=("$peer_pub")
             peer_allows+=("$peer_allowed")
-            peer_descs+=("$PEER_DESC")
+            peer_descs+=("$PEER_LABEL")
 
             local more=""
             read_menu_choice "是否继续添加其他末节节点？[y/N]: " more || more="N"
