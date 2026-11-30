@@ -1,6 +1,6 @@
 # 《脚本菜单层级与交互逻辑关系文档》
 
-> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.3.0"`）
+> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.3.3"`）
 > **快捷指令目标路径**：`SHORTCUT_PATH="/usr/local/bin/debian12"`
 > **远程仓库地址**：`REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"`
 > **文档原则**：100% 忠于源码原文，所有菜单项名称、编号、交互提示词、分支逻辑与核心执行命令均直接提取自当前脚本代码。
