@@ -28,11 +28,12 @@
 ### 2. 配置类 (`menu_config`)
 | 编号 | 功能名称 | 函数名 | 状态 |
 | :--- | :--- | :--- | :--- |
-| 2.1 | 安装常用依赖 | `config_install_deps` | ✅ 已完成 |
-| 2.2 | 修改 SSH 端口（两阶段双保险防锁死） | `config_change_ssh_port` | ✅ 已完成 |
-| 2.3 | 修改 SSH 登陆方式（密码/密钥）（两阶段双保险防锁死） | `config_toggle_ssh_auth` | ✅ 已完成 |
-| 2.4 | 设定定时重启（每日 / 每周 / 每月，默认北京时间） | `config_scheduled_reboot` | ✅ 已完成 |
-| 2.5 | 修改系统时区（CST, +8） | `config_set_timezone` | ✅ 已完成 |
+| 2.1 | 修改系统名称（同步更新 `/etc/hosts`） | `config_change_hostname` | ✅ 已完成 |
+| 2.2 | 安装常用依赖 | `config_install_deps` | ✅ 已完成 |
+| 2.3 | 修改 SSH 端口（两阶段双保险防锁死） | `config_change_ssh_port` | ✅ 已完成 |
+| 2.4 | 修改 SSH 登陆方式（密码/密钥）（两阶段双保险防锁死） | `config_toggle_ssh_auth` | ✅ 已完成 |
+| 2.5 | 设定定时重启（每日 / 每周 / 每月，默认北京时间） | `config_scheduled_reboot` | ✅ 已完成 |
+| 2.6 | 修改系统时区（CST, +8） | `config_set_timezone` | ✅ 已完成 |
 
 ### 3. 系统类 (`menu_system`)
 | 编号 | 功能名称 | 函数名 | 状态 |
@@ -55,6 +56,11 @@
 
 ## 二、完整版本迭代记录
 
+- **v1.4.0** (`2026-12-01`)
+  - 在【2. 配置类】新增第 `1` 项 `1. 修改系统名称`（`config_change_hostname`），原配置类菜单项顺延为 `2`~`6`（并同步顺延脚本内部跨模块引导编号）：
+    - 展示当前 `Hostname`，支持合法性校验（仅允许字母、数字、连字符 `-` 与点号 `.`，禁空格与首尾 `-`/`.`，每段不超 63 字符），留空回车直接取消。
+    - 通过 `hostnamectl set-hostname` 永久生效（极简无 systemd 环境回退 `/etc/hostname` + `hostname`），并自动同步更新 `/etc/hosts` 中 `127.0.1.1` 映射（无则追加），避免 `sudo` 报 `unable to resolve host`。
+  - 同步更新 `LOGIC_TREE.md` 与 `CHANGELOG.md`（保持 `README.md` 首页不变）。
 - **v1.3.3** (`2026-11-30`)
   - 精简末节节点配置时 `AllowedIPs` 的默认提示语格式：由 `请输入 <描述> 的所属 WG 网段 AllowedIPs（默认 <网段>，回车默认）：` 改为 `请输入 <描述> 的所属 WG 网段 AllowedIPs（回车默认 <网段>）：`，并同步更新 `LOGIC_TREE.md` 与 `README.md`。
 - **v1.3.2** (`2026-11-30`)

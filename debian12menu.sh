@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.3.3"
+SCRIPT_VERSION="1.4.0"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -136,7 +136,7 @@ run_remote_script() {
             return 1
         fi
     else
-        echo -e "${RED}${label}：缺少依赖命令 curl / wget，请先执行 [2.1 安装常用依赖]。${PLAIN}"
+        echo -e "${RED}${label}：缺少依赖命令 curl / wget，请先执行 [2.2 安装常用依赖]。${PLAIN}"
         rm -f "$tmp"
         return 1
     fi
@@ -780,7 +780,104 @@ check_beijing_speed() {
 # 2. 配置类 - 功能实现
 # ==============================================================================
 
-# 2.1 安装常用依赖
+# 2.1 修改系统名称
+config_change_hostname() {
+    require_root || return 1
+
+    local old_hostname=""
+    old_hostname="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo "未知")"
+    echo -e "${CYAN}[2.1] 当前系统名称 (Hostname): ${GREEN}${old_hostname}${PLAIN}"
+
+    local NEW_HOSTNAME=""
+    while true; do
+        read_menu_choice "请输入新的系统名称 (仅限字母、数字、连字符 -，直接回车取消): " NEW_HOSTNAME || {
+            echo -e "${YELLOW}已取消修改${PLAIN}"
+            return 0
+        }
+        if [[ -z "$NEW_HOSTNAME" ]]; then
+            echo -e "${YELLOW}已取消修改${PLAIN}"
+            return 0
+        fi
+
+        # 合法性校验：仅允许 a-zA-Z0-9、连字符 - 与点号 .，不能以 - 或 . 开头/结尾，无连续 ..，总长 <= 253 且每段 <= 63
+        local valid=1
+        if (( ${#NEW_HOSTNAME} > 253 )) || [[ "$NEW_HOSTNAME" == *..* ]]; then
+            valid=0
+        elif [[ ! "$NEW_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+            valid=0
+        else
+            local IFS='.'
+            local labels=() label=""
+            read -ra labels <<< "$NEW_HOSTNAME"
+            for label in "${labels[@]}"; do
+                if [[ -z "$label" ]] || (( ${#label} > 63 )) || [[ "$label" == -* || "$label" == *- ]]; then
+                    valid=0
+                    break
+                fi
+            done
+        fi
+
+        if (( valid )); then
+            break
+        fi
+        echo -e "${RED}输入无效：仅允许大小写字母、数字、连字符 - 和点号 .（不能含空格，不能以 - 或 . 开头/结尾），请重新输入或直接回车取消。${PLAIN}"
+    done
+
+    # 修改系统主机名并持久化
+    if command -v hostnamectl >/dev/null 2>&1; then
+        if ! hostnamectl set-hostname "$NEW_HOSTNAME"; then
+            echo -e "${RED}错误：hostnamectl set-hostname 执行失败，请检查 systemd / dbus 状态。${PLAIN}"
+            return 1
+        fi
+    else
+        echo "$NEW_HOSTNAME" > /etc/hostname || {
+            echo -e "${RED}错误：写入 /etc/hostname 失败。${PLAIN}"
+            return 1
+        }
+        hostname "$NEW_HOSTNAME" 2>/dev/null || true
+    fi
+
+    # 同步更新 /etc/hosts，防止 sudo 出现 unable to resolve host 警告
+    local host_entry="$NEW_HOSTNAME"
+    if [[ "$NEW_HOSTNAME" == *.* ]]; then
+        host_entry="${NEW_HOSTNAME} ${NEW_HOSTNAME%%.*}"
+    fi
+
+    if [[ ! -f /etc/hosts ]]; then
+        printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$host_entry" > /etc/hosts
+    else
+        local tmp_hosts=""
+        tmp_hosts="$(mktemp /tmp/debian12menu_hosts.XXXXXX 2>/dev/null)" || {
+            echo -e "${YELLOW}警告：创建临时文件失败，请手动检查 /etc/hosts 中的主机名映射。${PLAIN}"
+            echo -e "${GREEN}系统名称已成功修改为: ${NEW_HOSTNAME}（新开 SSH 会话或重新登录后命令行前缀即可生效）${PLAIN}"
+            return 0
+        }
+        trap "rm -f $(printf '%q' "$tmp_hosts")" INT TERM HUP EXIT
+
+        HOST_ENTRY="$host_entry" awk '
+            BEGIN { updated = 0 }
+            !updated && /^[[:space:]]*127\.0\.1\.1[[:space:]]+/ {
+                print "127.0.1.1 " ENVIRON["HOST_ENTRY"]
+                updated = 1
+                next
+            }
+            { print }
+            END {
+                if (!updated) {
+                    print "127.0.1.1 " ENVIRON["HOST_ENTRY"]
+                }
+            }
+        ' /etc/hosts > "$tmp_hosts"
+
+        cat "$tmp_hosts" > /etc/hosts
+        rm -f "$tmp_hosts"
+        trap - INT TERM HUP EXIT
+    fi
+
+    echo -e "${GREEN}系统名称已成功修改为: ${NEW_HOSTNAME}（新开 SSH 会话或重新登录后命令行前缀即可生效）${PLAIN}"
+}
+
+# 2.2 安装常用依赖
 config_install_deps() {
     require_root || return 1
 
@@ -788,7 +885,7 @@ config_install_deps() {
     local missing_pkgs=()
     local pkg
 
-    echo -e "${CYAN}[2.1] 正在检查常用依赖安装状态...${PLAIN}"
+    echo -e "${CYAN}[2.2] 正在检查常用依赖安装状态...${PLAIN}"
     for pkg in "${pkgs[@]}"; do
         local pkg_ok=0
         if is_pkg_installed "$pkg"; then
@@ -850,7 +947,7 @@ config_install_deps() {
     done
 }
 
-# 2.2 修改 SSH 端口（两阶段双保险防锁死）
+# 2.3 修改 SSH 端口（两阶段双保险防锁死）
 config_change_ssh_port() {
     require_root || return 1
 
@@ -870,7 +967,7 @@ config_change_ssh_port() {
         return 1
     fi
 
-    echo -e "${CYAN}[2.2] 当前实际生效的 SSH 端口：${GREEN}${old_ports[*]}${PLAIN}"
+    echo -e "${CYAN}[2.3] 当前实际生效的 SSH 端口：${GREEN}${old_ports[*]}${PLAIN}"
     local new_port=""
     read_menu_choice "请输入新的 SSH 端口号 [1-65535]（直接回车取消）: " new_port || return 0
     if [[ -z "$new_port" ]]; then
@@ -991,7 +1088,7 @@ config_change_ssh_port() {
     esac
 }
 
-# 2.3 修改 SSH 登陆方式（密码/密钥）（两阶段双保险防锁死）
+# 2.4 修改 SSH 登陆方式（密码/密钥）（两阶段双保险防锁死）
 config_toggle_ssh_auth() {
     require_root || return 1
 
@@ -1000,7 +1097,7 @@ config_toggle_ssh_auth() {
         return 1
     fi
 
-    echo -e "${CYAN}[2.3] 当前实际生效的 SSH 登录认证状态：${PLAIN}"
+    echo -e "${CYAN}[2.4] 当前实际生效的 SSH 登录认证状态：${PLAIN}"
     sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication|kbdinteractiveauthentication) '
     echo ""
     echo "请选择目标登录模式："
@@ -1174,7 +1271,7 @@ config_toggle_ssh_auth() {
     esac
 }
 
-# 2.4 设定定时重启
+# 2.5 设定定时重启
 config_scheduled_reboot() {
     require_root || return 1
 
@@ -1183,7 +1280,7 @@ config_scheduled_reboot() {
         return 1
     fi
 
-    echo -e "${CYAN}[2.4] 定时重启管理（默认以北京时间为准）：${PLAIN}"
+    echo -e "${CYAN}[2.5] 定时重启管理（默认以北京时间为准）：${PLAIN}"
     echo "  1. 设置定时重启（每日 / 每周 / 每月）"
     echo "  2. 查看当前定时重启任务"
     echo "  3. 清除定时重启任务"
@@ -1331,8 +1428,8 @@ config_scheduled_reboot() {
     esac
 }
 
-# 2.5 修改系统时区（CST, +8）
-# 注：2.4 config_scheduled_reboot 也会在需要校准北京时间时联动调用本函数
+# 2.6 修改系统时区（CST, +8）
+# 注：2.5 config_scheduled_reboot 也会在需要校准北京时间时联动调用本函数
 config_set_timezone() {
     require_root || return 1
 
@@ -1347,7 +1444,7 @@ config_set_timezone() {
         display_tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
     fi
 
-    echo -e "${CYAN}[2.5] 当前系统时区：${GREEN}${display_tz:-未知}${PLAIN}"
+    echo -e "${CYAN}[2.6] 当前系统时区：${GREEN}${display_tz:-未知}${PLAIN}"
     echo -e "${CYAN}当前系统时间：$(date '+%Y-%m-%d %H:%M:%S %Z (%z)')${PLAIN}"
 
     # 仅当 /etc/localtime 真实指向 Asia/Shanghai 且 /etc/timezone 无冲突时才直接跳过
@@ -2565,7 +2662,7 @@ wg_view_config() {
     fi
 
     if ! command -v nano >/dev/null 2>&1; then
-        echo -e "${RED}错误：未检测到 nano 编辑器，请先执行 [2.1 安装常用依赖] 或手动安装 nano。${PLAIN}"
+        echo -e "${RED}错误：未检测到 nano 编辑器，请先执行 [2.2 安装常用依赖] 或手动安装 nano。${PLAIN}"
         return 1
     fi
 
@@ -2872,43 +2969,48 @@ menu_config() {
         echo -e "${CYAN}========================================${PLAIN}"
         echo -e "${CYAN}           2. 配置类 菜单               ${PLAIN}"
         echo -e "${CYAN}========================================${PLAIN}"
-        echo "  1. 安装常用依赖"
-        echo "  2. 修改 SSH 端口"
-        echo "  3. 修改 SSH 登陆方式（密码/密钥）"
-        echo "  4. 设定定时重启"
-        echo "  5. 修改系统时区（CST, +8）"
+        echo "  1. 修改系统名称"
+        echo "  2. 安装常用依赖"
+        echo "  3. 修改 SSH 端口"
+        echo "  4. 修改 SSH 登陆方式（密码/密钥）"
+        echo "  5. 设定定时重启"
+        echo "  6. 修改系统时区（CST, +8）"
         echo "----------------------------------------"
-        echo "  0. 返回上一级"
+        echo "  0. 返回主菜单"
         echo -e "${CYAN}========================================${PLAIN}"
         local choice=""
-        read_menu_choice "请输入选项 [0-5]: " choice || return 0
+        read_menu_choice "请输入选项 [0-6]: " choice || return 0
 
         case "$choice" in
             1)
-                run_or_preview "2.1 安装常用依赖" config_install_deps
+                run_or_preview "2.1 修改系统名称" config_change_hostname
                 pause_and_continue
                 ;;
             2)
-                run_or_preview "2.2 修改 SSH 端口" config_change_ssh_port
+                run_or_preview "2.2 安装常用依赖" config_install_deps
                 pause_and_continue
                 ;;
             3)
-                run_or_preview "2.3 修改 SSH 登陆方式（密码/密钥）" config_toggle_ssh_auth
+                run_or_preview "2.3 修改 SSH 端口" config_change_ssh_port
                 pause_and_continue
                 ;;
             4)
-                run_or_preview "2.4 设定定时重启" config_scheduled_reboot
+                run_or_preview "2.4 修改 SSH 登陆方式（密码/密钥）" config_toggle_ssh_auth
                 pause_and_continue
                 ;;
             5)
-                run_or_preview "2.5 修改系统时区（CST, +8）" config_set_timezone
+                run_or_preview "2.5 设定定时重启" config_scheduled_reboot
+                pause_and_continue
+                ;;
+            6)
+                run_or_preview "2.6 修改系统时区（CST, +8）" config_set_timezone
                 pause_and_continue
                 ;;
             0)
                 return 0
                 ;;
             *)
-                echo -e "${RED}无效输入，请输入 0-5 之间的数字。${PLAIN}"
+                echo -e "${RED}无效输入，请输入 0-6 之间的数字。${PLAIN}"
                 ;;
         esac
     done
