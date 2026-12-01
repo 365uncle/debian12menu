@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.4.0"
+SCRIPT_VERSION="1.4.1"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -785,12 +785,14 @@ config_change_hostname() {
     require_root || return 1
 
     local old_hostname=""
-    old_hostname="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo "未知")"
+    old_hostname="$(hostname 2>/dev/null || true)"
+    [[ -z "$old_hostname" && -f /etc/hostname ]] && old_hostname="$(tr -d '[:space:]' < /etc/hostname 2>/dev/null || true)"
+    [[ -z "$old_hostname" ]] && old_hostname="未知"
     echo -e "${CYAN}[2.1] 当前系统名称 (Hostname): ${GREEN}${old_hostname}${PLAIN}"
 
     local NEW_HOSTNAME=""
     while true; do
-        read_menu_choice "请输入新的系统名称 (仅限字母、数字、连字符 -，直接回车取消): " NEW_HOSTNAME || {
+        read_menu_choice "请输入新的系统名称 (仅限字母、数字、连字符 - 与点号 .，直接回车取消): " NEW_HOSTNAME || {
             echo -e "${YELLOW}已取消修改${PLAIN}"
             return 0
         }
@@ -846,6 +848,9 @@ config_change_hostname() {
     if [[ ! -f /etc/hosts ]]; then
         printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$host_entry" > /etc/hosts
     else
+        local hosts_bak="/etc/hosts.bak.$(date +%Y%m%d%H%M%S)"
+        cp -a /etc/hosts "$hosts_bak" 2>/dev/null || true
+
         local tmp_hosts=""
         tmp_hosts="$(mktemp /tmp/debian12menu_hosts.XXXXXX 2>/dev/null)" || {
             echo -e "${YELLOW}警告：创建临时文件失败，请手动检查 /etc/hosts 中的主机名映射。${PLAIN}"
@@ -854,11 +859,14 @@ config_change_hostname() {
         }
         trap "rm -f $(printf '%q' "$tmp_hosts")" INT TERM HUP EXIT
 
-        HOST_ENTRY="$host_entry" awk '
+        # 替换首条 127.0.1.1 映射并自动去重其余重复 127.0.1.1 行；无则追加（T01/T04）
+        if ! HOST_ENTRY="$host_entry" awk '
             BEGIN { updated = 0 }
-            !updated && /^[[:space:]]*127\.0\.1\.1[[:space:]]+/ {
-                print "127.0.1.1 " ENVIRON["HOST_ENTRY"]
-                updated = 1
+            /^[[:space:]]*127\.0\.1\.1[[:space:]]+/ {
+                if (!updated) {
+                    print "127.0.1.1 " ENVIRON["HOST_ENTRY"]
+                    updated = 1
+                }
                 next
             }
             { print }
@@ -867,7 +875,12 @@ config_change_hostname() {
                     print "127.0.1.1 " ENVIRON["HOST_ENTRY"]
                 }
             }
-        ' /etc/hosts > "$tmp_hosts"
+        ' /etc/hosts > "$tmp_hosts" || [[ ! -s "$tmp_hosts" ]]; then
+            echo -e "${RED}错误：生成新的 /etc/hosts 失败，已放弃写入以保护原文件。${PLAIN}"
+            rm -f "$tmp_hosts"
+            trap - INT TERM HUP EXIT
+            return 1
+        fi
 
         cat "$tmp_hosts" > /etc/hosts
         rm -f "$tmp_hosts"
@@ -1356,7 +1369,7 @@ config_scheduled_reboot() {
             minute=$((10#${BASH_REMATCH[2]}))
 
             # 所有参数校验通过后，写入 crontab 前再检查系统时区（避免中途取消或输入错误产生时区副作用）
-            # 说明：此处联动调用 2.5 config_set_timezone 同步系统时区
+            # 说明：此处联动调用 2.6 config_set_timezone 同步系统时区
             local cur_tz="" tz_label="北京时间"
             cur_tz="$(get_current_timezone || true)"
             if [[ "$cur_tz" != "Asia/Shanghai" ]]; then
@@ -1486,7 +1499,7 @@ config_set_timezone() {
         return 1
     fi
 
-    # 若 cron 正在运行，重启以刷新其缓存的时区（确保 2.4 定时重启按北京时间触发）
+    # 若 cron 正在运行，重启以刷新其缓存的时区（确保 2.5 定时重启按北京时间触发）
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet cron 2>/dev/null; then
         if systemctl restart cron 2>/dev/null; then
             echo -e "${GREEN}已联动重启 cron 服务，定时任务将立即按北京时间生效。${PLAIN}"

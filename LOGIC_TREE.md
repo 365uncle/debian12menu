@@ -1,6 +1,6 @@
 # 《脚本菜单层级与交互逻辑关系文档》
 
-> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.4.0"`）
+> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.4.1"`）
 > **快捷指令目标路径**：`SHORTCUT_PATH="/usr/local/bin/debian12"`
 > **远程仓库地址**：`REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"`
 > **文档原则**：100% 忠于源码原文，所有菜单项名称、编号、交互提示词、分支逻辑与核心执行命令均直接提取自当前脚本代码。
@@ -146,10 +146,10 @@
 #### 节点 `2 -> 1`：`1. 修改系统名称`（`config_change_hostname`）
 - **前置校验与用户交互**：
   1. 校验 root 权限（`require_root`）；先展示当前主机名：`[2.1] 当前系统名称 (Hostname): <当前主机名>`。
-  2. 循环提示：`请输入新的系统名称 (仅限字母、数字、连字符 -，直接回车取消): `（直接回车或遇 EOF 打印 `已取消修改` 并返回；合法性校验仅允许 `a-zA-Z0-9.-`、无空格、无连续 `..`、不以 `-` 或 `.` 开头/结尾、总长 `<=253` 且每段 `<=63`）。
+  2. 循环提示：`请输入新的系统名称 (仅限字母、数字、连字符 - 与点号 .，直接回车取消): `（直接回车或遇 EOF 打印 `已取消修改` 并返回；合法性校验仅允许 `a-zA-Z0-9.-`、无空格、无连续 `..`、不以 `-` 或 `.` 开头/结尾、总长 `<=253` 且每段 `<=63`）。
 - **核心执行动作/命令原文**：
   - 优先执行 `hostnamectl set-hostname "$NEW_HOSTNAME"`（无 `hostnamectl` 时回退写 `/etc/hostname` 并执行 `hostname "$NEW_HOSTNAME"`）。
-  - 通过临时文件与 `awk` 同步更新 `/etc/hosts` 中的 `127.0.1.1` 行（若不存在则追加 `127.0.1.1 <NEW_HOSTNAME>`，FQDN 自动附加短主机名），避免 `sudo` 报 `unable to resolve host`。
+  - 先备份 `/etc/hosts.bak.<时间戳>`，再通过临时文件与 `awk` 同步更新 `/etc/hosts` 中的 `127.0.1.1` 行并自动去重其余重复 `127.0.1.1` 行（若不存在则追加，FQDN 自动附加短主机名），经状态码与非空校验通过后才写回，避免 `sudo` 报 `unable to resolve host`。
 - **执行结果反馈**：成功打印 `系统名称已成功修改为: <NEW_HOSTNAME>（新开 SSH 会话或重新登录后命令行前缀即可生效）`；取消打印 `已取消修改`；结束后 `按回车键继续...` 返回 `2. 配置类 菜单`。
 
 #### 节点 `2 -> 2`：`2. 安装常用依赖`（`config_install_deps`）
