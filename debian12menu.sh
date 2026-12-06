@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.6.1"
+SCRIPT_VERSION="1.6.2"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -1353,15 +1353,15 @@ config_ssh_whitelist() {
         return 1
     fi
 
-    # 1. 提取当前真实连接来源 IP（来自 $SSH_CONNECTION 第一列）
-    local current_ip=""
+    # 1. 提取当前真实连接来源 IP（来自 $SSH_CONNECTION 第一列，仅供方式 1 一键添加使用）
+    local CURRENT_CLIENT_IP=""
     if [[ -n "${SSH_CONNECTION:-}" ]]; then
-        current_ip="${SSH_CONNECTION%% *}"
-        echo -e "${CYAN}当前 SSH 连接来源 IP: ${GREEN}${current_ip}${PLAIN}"
+        CURRENT_CLIENT_IP="${SSH_CONNECTION%% *}"
+        echo -e "${CYAN}当前 SSH 连接来源 IP: ${GREEN}${CURRENT_CLIENT_IP}${PLAIN}"
     fi
 
-    # 2. 提取本机 wg0 接口的 /24 参考网段（优先从 wg0.conf 读取，回退 ip addr）
-    local wg_subnet="" wg_raw_addr=""
+    # 2. 提取本机 wg0 接口的 /24 参考网段（优先从 wg0.conf 读取，回退 ip addr；仅供方式 1 一键添加使用）
+    local DEFAULT_WG_CIDR="" wg_raw_addr=""
     if [[ -f /etc/wireguard/wg0.conf ]]; then
         wg_raw_addr="$(awk -F'=' '/^[[:space:]]*Address[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); split($2, a, ","); print a[1]; exit}' /etc/wireguard/wg0.conf 2>/dev/null || true)"
     fi
@@ -1370,8 +1370,8 @@ config_ssh_whitelist() {
     fi
     if is_valid_ipv4_cidr "$wg_raw_addr"; then
         local wg_ip="${wg_raw_addr%%/*}"
-        wg_subnet="${wg_ip%.*}.0/24"
-        echo -e "${CYAN}检测到本机 WireGuard (wg0) 网段参考: ${GREEN}${wg_subnet}${PLAIN}"
+        DEFAULT_WG_CIDR="${wg_ip%.*}.0/24"
+        echo -e "${CYAN}检测到本机 WireGuard (wg0) 网段参考: ${GREEN}${DEFAULT_WG_CIDR}${PLAIN}"
     fi
 
     # 3. 扫描 /etc/ssh/ 下其他配置文件是否存在冲突的 AllowUsers / DenyUsers 或 Match 块（U02）
@@ -1413,14 +1413,19 @@ config_ssh_whitelist() {
                 ;;
             2)
                 action_mode="append"
-                # 解析现有白名单中的条目与可选备注，统一归类至“按网段添加”或“按单IP添加”
+                # 解析现有白名单中的条目与可选备注，归类至“WG内网网段 / 单IP地址 / 自定义网段”
                 # 精确匹配已知分类标题（兼顾旧版分类名），避免“# 1. 家里宽带”这类数字开头备注被误判丢弃（W01）
-                local line="" pending_note="" entry="" inferred_cat="" custom_directives=""
+                local line="" pending_note="" entry="" current_section="" inferred_cat="" custom_directives=""
                 while IFS= read -r line; do
                     line="${line%$'\r'}"
                     if [[ -z "$line" || "$line" == "# ${wl_file}" || "$line" =~ ^[[:space:]]*Match[[:space:]]+all[[:space:]]*$ ]]; then
                         pending_note=""
-                    elif [[ "$line" =~ ^#[[:space:]]*[0-9]+\.[[:space:]]*(按网段添加|按单IP添加|内网组网段|外部跳板/救命单[[:space:]]*IP)[[:space:]]*$ ]]; then
+                    elif [[ "$line" =~ ^#[[:space:]]*[0-9]+\.[[:space:]]*(WG内网网段|单IP地址|自定义网段|按网段添加|按单IP添加|内网组网段|外部跳板/救命单[[:space:]]*IP)[[:space:]]*$ ]]; then
+                        case "${BASH_REMATCH[1]}" in
+                            WG内网网段|内网组网段) current_section="WG内网网段" ;;
+                            单IP地址|按单IP添加|外部跳板/救命单*IP) current_section="单IP地址" ;;
+                            自定义网段|按网段添加) current_section="自定义网段" ;;
+                        esac
                         pending_note=""
                     elif [[ "$line" =~ ^#[[:space:]]*(.+)$ ]]; then
                         pending_note="${BASH_REMATCH[1]}"
@@ -1428,9 +1433,13 @@ config_ssh_whitelist() {
                         local raw_entries="${BASH_REMATCH[1]}"
                         for entry in $raw_entries; do
                             if [[ "$entry" == */* ]]; then
-                                inferred_cat="按网段添加"
+                                if [[ "$current_section" == "WG内网网段" ]]; then
+                                    inferred_cat="WG内网网段"
+                                else
+                                    inferred_cat="自定义网段"
+                                fi
                             else
-                                inferred_cat="按单IP添加"
+                                inferred_cat="单IP地址"
                             fi
                             rule_cats+=("$inferred_cat")
                             rule_entries+=("$entry")
@@ -1495,22 +1504,202 @@ config_ssh_whitelist() {
         esac
     fi
 
-    # 5. 循环引导式添加白名单条目（1.选类型 -> 2.输用户名 -> 3.输网段/单IP -> 4.可选备注）
+    # 5. 循环引导式添加白名单条目（1.一键WG+当前SSH / 2.纯手动单IP / 3.纯手动自定义网段）
     local added_any=0
     while true; do
         echo ""
-        echo -e "${CYAN}请选择白名单添加类型：${PLAIN}"
-        echo "  1. 按网段添加"
-        echo "  2. 按单IP添加"
-        echo "  0. 结束 / 取消录入"
-        local cat_choice="" cur_cat=""
-        read_menu_choice "请输入选项 [0-2]: " cat_choice || return 0
+        echo -e "${CYAN}请选择白名单添加方式：${PLAIN}"
+        echo "  1. 一键添加WG网段、当前连接SSH地址"
+        echo "  2. 添加单IP地址"
+        echo "  3. 添加自定义网段"
+        if (( ${#rule_entries[@]} == 0 )) || [[ "$action_mode" == "append" && $added_any -eq 0 ]]; then
+            echo "  0. 取消返回"
+        else
+            echo "  0. 结束添加并预览保存"
+        fi
+        local cat_choice=""
+        read_menu_choice "请输入选项 [0-3]: " cat_choice || return 0
+
+        local cont_prompt="是否继续添加下一条白名单规则？(y/n): "
         case "$cat_choice" in
             1)
-                cur_cat="按网段添加"
+                cont_prompt="是否继续添加其他白名单规则？(y/n): "
+
+                # 第一步：确认登录用户名与 WG 网段
+                local wl_user=""
+                while true; do
+                    read_menu_choice "请输入允许的登录用户名（默认 root，回车默认，支持 *）: " wl_user || return 0
+                    [[ -z "$wl_user" ]] && wl_user="root"
+                    if [[ "$wl_user" =~ ^[A-Za-z0-9._*-]+$ ]]; then
+                        break
+                    fi
+                    echo -e "${RED}用户名格式无效：仅允许字母、数字、.、_、- 或 *，不可含空格或 @。${PLAIN}"
+                done
+
+                local wg_target=""
+                while true; do
+                    if [[ -n "$DEFAULT_WG_CIDR" ]]; then
+                        read_menu_choice "请输入允许的 WG 网段（如 1.1.1.0/24，回车默认 ${DEFAULT_WG_CIDR}，输入 s 跳过此项）: " wg_target || return 0
+                        if [[ "${wg_target,,}" == "s" || "$wg_target" == "-" ]]; then
+                            wg_target=""
+                            break
+                        fi
+                        [[ -z "$wg_target" ]] && wg_target="$DEFAULT_WG_CIDR"
+                    else
+                        read_menu_choice "未检测到本机 WG 接口，请手动输入允许的 WG 网段（如 1.1.1.0/24，直接回车跳过此项）: " wg_target || return 0
+                        [[ -z "$wg_target" ]] && break
+                    fi
+                    if is_valid_ssh_wl_target "$wg_target" && [[ "$wg_target" == */* ]]; then
+                        break
+                    fi
+                    echo -e "${RED}网段格式无效：必须包含合法 CIDR 掩码前缀（如 1.1.1.0/24 或 fd00::/64，禁止空格）。${PLAIN}"
+                done
+
+                if [[ -n "$wg_target" ]]; then
+                    local wg_entry="${wl_user}@${wg_target}"
+                    local is_dup=0 ex=""
+                    for ex in "${rule_entries[@]}"; do [[ "$ex" == "$wg_entry" ]] && is_dup=1; done
+                    if [[ $is_dup -eq 1 ]]; then
+                        echo -e "${YELLOW}条目 ${wg_entry} 已在白名单中，已自动跳过重复添加。${PLAIN}"
+                    else
+                        local wg_note=""
+                        read_menu_choice "请输入该 WG 网段的备注说明（可选，直接回车默认不添加备注）: " wg_note || return 0
+                        wg_note="${wg_note//[$'\t\r\n']/ }"
+                        rule_cats+=("WG内网网段")
+                        rule_entries+=("$wg_entry")
+                        rule_notes+=("$wg_note")
+                        added_any=1
+                        if [[ -n "$wg_note" ]]; then
+                            echo -e "${GREEN}已暂存白名单规则：[WG内网网段] AllowUsers ${wg_entry}（备注：${wg_note}）${PLAIN}"
+                        else
+                            echo -e "${GREEN}已暂存白名单规则：[WG内网网段] AllowUsers ${wg_entry}${PLAIN}"
+                        fi
+                    fi
+                fi
+
+                # 第二步：确认并录入当前连接 SSH 单 IP
+                local ssh_target=""
+                while true; do
+                    if [[ -n "$CURRENT_CLIENT_IP" ]]; then
+                        read_menu_choice "请输入允许的当前 SSH 连接地址（如 1.1.1.1，回车默认 ${CURRENT_CLIENT_IP}，输入 s 跳过此项）: " ssh_target || return 0
+                        if [[ "${ssh_target,,}" == "s" || "$ssh_target" == "-" ]]; then
+                            ssh_target=""
+                            break
+                        fi
+                        [[ -z "$ssh_target" ]] && ssh_target="$CURRENT_CLIENT_IP"
+                    else
+                        read_menu_choice "未检测到当前 SSH 连接地址，请手动输入单个 IP 地址（如 1.1.1.1，直接回车跳过此项）: " ssh_target || return 0
+                        [[ -z "$ssh_target" ]] && break
+                    fi
+                    if is_valid_ssh_wl_target "$ssh_target" && [[ "$ssh_target" != */* ]]; then
+                        break
+                    fi
+                    echo -e "${RED}单 IP 格式无效：请输入单个合法 IPv4 或 IPv6 地址（不含掩码、空格或非法字符）。${PLAIN}"
+                done
+
+                if [[ -n "$ssh_target" ]]; then
+                    local ssh_entry="${wl_user}@${ssh_target}"
+                    local is_dup=0 ex=""
+                    for ex in "${rule_entries[@]}"; do [[ "$ex" == "$ssh_entry" ]] && is_dup=1; done
+                    if [[ $is_dup -eq 1 ]]; then
+                        echo -e "${YELLOW}条目 ${ssh_entry} 已在白名单中，已自动跳过重复添加。${PLAIN}"
+                    else
+                        local ssh_note=""
+                        read_menu_choice "请输入该单 IP 的备注说明（可选，直接回车默认不添加备注）: " ssh_note || return 0
+                        ssh_note="${ssh_note//[$'\t\r\n']/ }"
+                        rule_cats+=("单IP地址")
+                        rule_entries+=("$ssh_entry")
+                        rule_notes+=("$ssh_note")
+                        added_any=1
+                        if [[ -n "$ssh_note" ]]; then
+                            echo -e "${GREEN}已暂存白名单规则：[单IP地址] AllowUsers ${ssh_entry}（备注：${ssh_note}）${PLAIN}"
+                        else
+                            echo -e "${GREEN}已暂存白名单规则：[单IP地址] AllowUsers ${ssh_entry}${PLAIN}"
+                        fi
+                    fi
+                fi
                 ;;
             2)
-                cur_cat="按单IP添加"
+                # 纯手动添加单 IP（不读取任何默认值，必填）
+                local wl_user=""
+                while true; do
+                    read_menu_choice "请输入允许的登录用户名（默认 root，回车默认，支持 *）: " wl_user || return 0
+                    [[ -z "$wl_user" ]] && wl_user="root"
+                    if [[ "$wl_user" =~ ^[A-Za-z0-9._*-]+$ ]]; then
+                        break
+                    fi
+                    echo -e "${RED}用户名格式无效：仅允许字母、数字、.、_、- 或 *，不可含空格或 @。${PLAIN}"
+                done
+
+                local wl_target=""
+                while true; do
+                    read_menu_choice "请输入允许的单个 IPv4/IPv6 地址（如 1.1.1.1）: " wl_target || return 0
+                    if is_valid_ssh_wl_target "$wl_target" && [[ "$wl_target" != */* ]]; then
+                        break
+                    fi
+                    echo -e "${RED}单 IP 格式无效：请输入单个合法 IPv4 或 IPv6 地址（必填，不含掩码、空格或非法字符）。${PLAIN}"
+                done
+
+                local new_entry="${wl_user}@${wl_target}"
+                local is_dup=0 ex=""
+                for ex in "${rule_entries[@]}"; do [[ "$ex" == "$new_entry" ]] && is_dup=1; done
+                if [[ $is_dup -eq 1 ]]; then
+                    echo -e "${YELLOW}条目 ${new_entry} 已在白名单中，已自动跳过重复添加。${PLAIN}"
+                else
+                    local wl_note=""
+                    read_menu_choice "请输入该条目的备注说明（可选，直接回车默认不添加备注）: " wl_note || return 0
+                    wl_note="${wl_note//[$'\t\r\n']/ }"
+                    rule_cats+=("单IP地址")
+                    rule_entries+=("$new_entry")
+                    rule_notes+=("$wl_note")
+                    added_any=1
+                    if [[ -n "$wl_note" ]]; then
+                        echo -e "${GREEN}已暂存白名单规则：[单IP地址] AllowUsers ${new_entry}（备注：${wl_note}）${PLAIN}"
+                    else
+                        echo -e "${GREEN}已暂存白名单规则：[单IP地址] AllowUsers ${new_entry}${PLAIN}"
+                    fi
+                fi
+                ;;
+            3)
+                # 纯手动添加自定义网段（不读取任何默认值，必填）
+                local wl_user=""
+                while true; do
+                    read_menu_choice "请输入允许的登录用户名（默认 root，回车默认，支持 *）: " wl_user || return 0
+                    [[ -z "$wl_user" ]] && wl_user="root"
+                    if [[ "$wl_user" =~ ^[A-Za-z0-9._*-]+$ ]]; then
+                        break
+                    fi
+                    echo -e "${RED}用户名格式无效：仅允许字母、数字、.、_、- 或 *，不可含空格或 @。${PLAIN}"
+                done
+
+                local wl_target=""
+                while true; do
+                    read_menu_choice "请输入允许的 CIDR 网段（如 1.1.1.0/24）: " wl_target || return 0
+                    if is_valid_ssh_wl_target "$wl_target" && [[ "$wl_target" == */* ]]; then
+                        break
+                    fi
+                    echo -e "${RED}网段格式无效：必须输入合法 CIDR 网段（必填，如 1.1.1.0/24 或 fd00::/64，禁止空格）。${PLAIN}"
+                done
+
+                local new_entry="${wl_user}@${wl_target}"
+                local is_dup=0 ex=""
+                for ex in "${rule_entries[@]}"; do [[ "$ex" == "$new_entry" ]] && is_dup=1; done
+                if [[ $is_dup -eq 1 ]]; then
+                    echo -e "${YELLOW}条目 ${new_entry} 已在白名单中，已自动跳过重复添加。${PLAIN}"
+                else
+                    local wl_note=""
+                    read_menu_choice "请输入该条目的备注说明（可选，直接回车默认不添加备注）: " wl_note || return 0
+                    wl_note="${wl_note//[$'\t\r\n']/ }"
+                    rule_cats+=("自定义网段")
+                    rule_entries+=("$new_entry")
+                    rule_notes+=("$wl_note")
+                    added_any=1
+                    if [[ -n "$wl_note" ]]; then
+                        echo -e "${GREEN}已暂存白名单规则：[自定义网段] AllowUsers ${new_entry}（备注：${wl_note}）${PLAIN}"
+                    else
+                        echo -e "${GREEN}已暂存白名单规则：[自定义网段] AllowUsers ${new_entry}${PLAIN}"
+                    fi
+                fi
                 ;;
             0)
                 if (( ${#rule_entries[@]} == 0 )) || [[ "$action_mode" == "append" && $added_any -eq 0 ]]; then
@@ -1520,85 +1709,15 @@ config_ssh_whitelist() {
                 break
                 ;;
             *)
-                echo -e "${RED}无效输入，请输入 0-2 之间的数字。${PLAIN}"
+                echo -e "${RED}无效输入，请输入 0-3 之间的数字。${PLAIN}"
                 continue
                 ;;
         esac
 
-        # 第 2 步：输入允许的登录用户名（默认 root）
-        local wl_user=""
-        while true; do
-            read_menu_choice "请输入允许的登录用户名（默认 root，回车默认，支持 *）: " wl_user || return 0
-            [[ -z "$wl_user" ]] && wl_user="root"
-            if [[ "$wl_user" =~ ^[A-Za-z0-9._*-]+$ ]]; then
-                break
-            fi
-            echo -e "${RED}用户名格式无效：仅允许字母、数字、.、_、- 或 *，不可含空格或 @。${PLAIN}"
-        done
-
-        # 第 3 步：按所选类型输入 CIDR 网段或单个 IP，严格区分校验
-        local default_target="" target_prompt=""
-        if [[ "$cat_choice" == "1" ]]; then
-            if [[ -n "$wg_subnet" ]]; then
-                default_target="$wg_subnet"
-                target_prompt="请输入允许的 CIDR 网段（回车默认 ${wg_subnet}，如 10.1.1.0/24 或 112.96.0.0/16）: "
-            else
-                target_prompt="请输入允许的 CIDR 网段（如 10.1.1.0/24 或 112.96.0.0/16）: "
-            fi
-        else
-            if [[ -n "$current_ip" ]]; then
-                default_target="$current_ip"
-                target_prompt="请输入允许的单个 IPv4/IPv6 地址（回车默认 ${current_ip}，如 203.0.113.10）: "
-            else
-                target_prompt="请输入允许的单个 IPv4/IPv6 地址（如 203.0.113.10）: "
-            fi
-        fi
-
-        local wl_target=""
-        while true; do
-            read_menu_choice "$target_prompt" wl_target || return 0
-            [[ -z "$wl_target" && -n "$default_target" ]] && wl_target="$default_target"
-            if [[ "$cat_choice" == "1" ]]; then
-                if is_valid_ssh_wl_target "$wl_target" && [[ "$wl_target" == */* ]]; then
-                    break
-                fi
-                echo -e "${RED}网段格式无效：必须包含合法 CIDR 掩码前缀（如 10.1.1.0/24 或 fd00::/64，禁止空格）。${PLAIN}"
-            else
-                if is_valid_ssh_wl_target "$wl_target" && [[ "$wl_target" != */* ]]; then
-                    break
-                fi
-                echo -e "${RED}单 IP 格式无效：请输入单个合法 IPv4 或 IPv6 地址（不含掩码、空格或非法字符）。${PLAIN}"
-            fi
-        done
-
-        local new_entry="${wl_user}@${wl_target}"
-        local is_dup=0 ex=""
-        for ex in "${rule_entries[@]}"; do
-            [[ "$ex" == "$new_entry" ]] && is_dup=1
-        done
-        if [[ $is_dup -eq 1 ]]; then
-            echo -e "${YELLOW}条目 ${new_entry} 已在白名单中，已自动跳过重复添加。${PLAIN}"
-        else
-            # 第 4 步：可选添加备注（默认不添加）
-            local wl_note=""
-            read_menu_choice "请输入该条目的备注说明（可选，直接回车默认不添加备注）: " wl_note || return 0
-            wl_note="${wl_note//[$'\t\r\n']/ }"
-
-            rule_cats+=("$cur_cat")
-            rule_entries+=("$new_entry")
-            rule_notes+=("$wl_note")
-            added_any=1
-            if [[ -n "$wl_note" ]]; then
-                echo -e "${GREEN}已暂存白名单规则：[${cur_cat}] AllowUsers ${new_entry}（备注：${wl_note}）${PLAIN}"
-            else
-                echo -e "${GREEN}已暂存白名单规则：[${cur_cat}] AllowUsers ${new_entry}${PLAIN}"
-            fi
-        fi
-
-        # 第 5 步：循环询问是否继续添加
+        # 循环询问是否继续添加
         local cont=""
         while true; do
-            read_menu_choice "是否继续添加下一条白名单规则？(y/n，输入 n 结束添加并进入下一步): " cont || cont="n"
+            read_menu_choice "$cont_prompt" cont || cont="n"
             case "${cont,,}" in
                 ""|y|yes)
                     cont="y"
@@ -1633,7 +1752,7 @@ config_ssh_whitelist() {
         # 强制回到全局上下文，防止被更早 drop-in 中未闭合的 Match 块静默吞掉（U02）
         echo "Match all"
         local cat_idx=0 cat_name="" i=0
-        for cat_name in "按网段添加" "按单IP添加"; do
+        for cat_name in "WG内网网段" "单IP地址" "自定义网段"; do
             local has_items=0
             for i in "${!rule_entries[@]}"; do
                 if [[ "${rule_cats[$i]}" == "$cat_name" ]]; then
@@ -1662,8 +1781,8 @@ config_ssh_whitelist() {
     echo "========================================"
 
     # 提醒检查当前连接 IP 是否在显式白名单中
-    if [[ -n "$current_ip" ]] && ! grep -qF "@${current_ip}" "$tmp_wl" && ! grep -qE '@(\*|0\.0\.0\.0/0|::/0)$' "$tmp_wl"; then
-        echo -e "${YELLOW}提示：当前连接来源 IP (${current_ip}) 未显式出现在单 IP 条目中，请确认它已被上方网段覆盖，否则新窗口测试将会失败并触发自动回退。${PLAIN}"
+    if [[ -n "$CURRENT_CLIENT_IP" ]] && ! grep -qF "@${CURRENT_CLIENT_IP}" "$tmp_wl" && ! grep -qE '@(\*|0\.0\.0\.0/0|::/0)$' "$tmp_wl"; then
+        echo -e "${YELLOW}提示：当前连接来源 IP (${CURRENT_CLIENT_IP}) 未显式出现在单 IP 条目中，请确认它已被上方网段覆盖，否则新窗口测试将会失败并触发自动回退。${PLAIN}"
     fi
 
     # 7. 双保险防失联生效流程：备份 -> 写入 -> sshd -t 预检 -> reload -> 新窗口测试确认
