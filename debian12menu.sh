@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.6.0"
+SCRIPT_VERSION="1.6.1"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -1393,7 +1393,7 @@ config_ssh_whitelist() {
     fi
 
     # 4. 检测现有 99-whitelist.conf 状态并选择操作模式
-    local -a cat_order=() rule_cats=() rule_entries=()
+    local -a rule_cats=() rule_entries=() rule_notes=()
     local action_mode="new"
     if [[ -f "$wl_file" ]]; then
         echo ""
@@ -1413,25 +1413,50 @@ config_ssh_whitelist() {
                 ;;
             2)
                 action_mode="append"
-                # 解析现有白名单中的分类与 AllowUsers 条目，便于归并追加与防重
-                local parsed_cat="默认白名单" line="" c_name="" entry=""
+                # 解析现有白名单中的条目与可选备注，统一归类至“按网段添加”或“按单IP添加”
+                # 精确匹配已知分类标题（兼顾旧版分类名），避免“# 1. 家里宽带”这类数字开头备注被误判丢弃（W01）
+                local line="" pending_note="" entry="" inferred_cat="" custom_directives=""
                 while IFS= read -r line; do
                     line="${line%$'\r'}"
-                    if [[ "$line" =~ ^#[[:space:]]*[0-9]+\.[[:space:]]*(.+)$ ]]; then
-                        parsed_cat="${BASH_REMATCH[1]}"
+                    if [[ -z "$line" || "$line" == "# ${wl_file}" || "$line" =~ ^[[:space:]]*Match[[:space:]]+all[[:space:]]*$ ]]; then
+                        pending_note=""
+                    elif [[ "$line" =~ ^#[[:space:]]*[0-9]+\.[[:space:]]*(按网段添加|按单IP添加|内网组网段|外部跳板/救命单[[:space:]]*IP)[[:space:]]*$ ]]; then
+                        pending_note=""
+                    elif [[ "$line" =~ ^#[[:space:]]*(.+)$ ]]; then
+                        pending_note="${BASH_REMATCH[1]}"
                     elif [[ "$line" =~ ^[[:space:]]*AllowUsers[[:space:]]+(.+)$ ]]; then
                         local raw_entries="${BASH_REMATCH[1]}"
                         for entry in $raw_entries; do
-                            local cat_exists=0 c=""
-                            for c in "${cat_order[@]}"; do
-                                [[ "$c" == "$parsed_cat" ]] && cat_exists=1
-                            done
-                            [[ $cat_exists -eq 0 ]] && cat_order+=("$parsed_cat")
-                            rule_cats+=("$parsed_cat")
+                            if [[ "$entry" == */* ]]; then
+                                inferred_cat="按网段添加"
+                            else
+                                inferred_cat="按单IP添加"
+                            fi
+                            rule_cats+=("$inferred_cat")
                             rule_entries+=("$entry")
+                            rule_notes+=("$pending_note")
+                            pending_note=""
                         done
+                    else
+                        # 记录非 AllowUsers / Match all 的手工指令，提醒用户避免静默覆盖（W02）
+                        custom_directives+="  ${line}"$'\n'
+                        pending_note=""
                     fi
                 done < "$wl_file"
+
+                if [[ -n "$custom_directives" ]]; then
+                    echo -e "${YELLOW}警告：检测到 ${wl_file} 中存在以下非脚本托管的手工指令，追加重写会将其覆盖：${PLAIN}"
+                    printf '%s' "$custom_directives"
+                    local ov_confirm=""
+                    read_menu_choice "确认继续追加并覆盖上述手工指令？[y/N]: " ov_confirm || return 0
+                    case "${ov_confirm,,}" in
+                        y|yes) ;;
+                        *)
+                            echo -e "${YELLOW}已取消追加操作，原白名单配置未作任何修改。${PLAIN}"
+                            return 0
+                            ;;
+                    esac
+                fi
                 ;;
             3)
                 local clear_confirm=""
@@ -1470,31 +1495,22 @@ config_ssh_whitelist() {
         esac
     fi
 
-    # 5. 循环引导式添加白名单条目
+    # 5. 循环引导式添加白名单条目（1.选类型 -> 2.输用户名 -> 3.输网段/单IP -> 4.可选备注）
     local added_any=0
     while true; do
         echo ""
-        echo -e "${CYAN}请选择该白名单条目的分类备注：${PLAIN}"
-        echo "  1. 内网组网段"
-        echo "  2. 外部跳板/救命单 IP"
-        echo "  3. 自定义备注"
+        echo -e "${CYAN}请选择白名单添加类型：${PLAIN}"
+        echo "  1. 按网段添加"
+        echo "  2. 按单IP添加"
         echo "  0. 结束 / 取消录入"
         local cat_choice="" cur_cat=""
-        read_menu_choice "请输入分类选项 [0-3]: " cat_choice || return 0
+        read_menu_choice "请输入选项 [0-2]: " cat_choice || return 0
         case "$cat_choice" in
             1)
-                cur_cat="内网组网段"
+                cur_cat="按网段添加"
                 ;;
             2)
-                cur_cat="外部跳板/救命单 IP"
-                ;;
-            3)
-                while true; do
-                    read_menu_choice "请输入自定义分类备注（如 公司固定IP）: " cur_cat || return 0
-                    cur_cat="${cur_cat//[$'\t\r\n']/ }"
-                    [[ -n "$cur_cat" ]] && break
-                    echo -e "${RED}分类备注不能为空，请重新输入。${PLAIN}"
-                done
+                cur_cat="按单IP添加"
                 ;;
             0)
                 if (( ${#rule_entries[@]} == 0 )) || [[ "$action_mode" == "append" && $added_any -eq 0 ]]; then
@@ -1504,12 +1520,12 @@ config_ssh_whitelist() {
                 break
                 ;;
             *)
-                echo -e "${RED}无效输入，请输入 0-3 之间的数字。${PLAIN}"
+                echo -e "${RED}无效输入，请输入 0-2 之间的数字。${PLAIN}"
                 continue
                 ;;
         esac
 
-        # 输入允许的登录用户名（默认 root）
+        # 第 2 步：输入允许的登录用户名（默认 root）
         local wl_user=""
         while true; do
             read_menu_choice "请输入允许的登录用户名（默认 root，回车默认，支持 *）: " wl_user || return 0
@@ -1520,24 +1536,39 @@ config_ssh_whitelist() {
             echo -e "${RED}用户名格式无效：仅允许字母、数字、.、_、- 或 *，不可含空格或 @。${PLAIN}"
         done
 
-        # 输入允许的来源 IP 或 CIDR 网段（按分类智能提供默认参考）
-        local default_target="" target_prompt="请输入允许的来源 IP 或 CIDR 网段（如 203.0.113.10 或 10.1.1.0/24）: "
-        if [[ "$cat_choice" == "1" && -n "$wg_subnet" ]]; then
-            default_target="$wg_subnet"
-            target_prompt="请输入允许的来源 IP 或 CIDR 网段（回车默认 ${wg_subnet}，如 10.1.1.0/24）: "
-        elif [[ "$cat_choice" == "2" && -n "$current_ip" ]]; then
-            default_target="$current_ip"
-            target_prompt="请输入允许的来源 IP 或 CIDR 网段（回车默认 ${current_ip}，如 203.0.113.10）: "
+        # 第 3 步：按所选类型输入 CIDR 网段或单个 IP，严格区分校验
+        local default_target="" target_prompt=""
+        if [[ "$cat_choice" == "1" ]]; then
+            if [[ -n "$wg_subnet" ]]; then
+                default_target="$wg_subnet"
+                target_prompt="请输入允许的 CIDR 网段（回车默认 ${wg_subnet}，如 10.1.1.0/24 或 112.96.0.0/16）: "
+            else
+                target_prompt="请输入允许的 CIDR 网段（如 10.1.1.0/24 或 112.96.0.0/16）: "
+            fi
+        else
+            if [[ -n "$current_ip" ]]; then
+                default_target="$current_ip"
+                target_prompt="请输入允许的单个 IPv4/IPv6 地址（回车默认 ${current_ip}，如 203.0.113.10）: "
+            else
+                target_prompt="请输入允许的单个 IPv4/IPv6 地址（如 203.0.113.10）: "
+            fi
         fi
 
         local wl_target=""
         while true; do
             read_menu_choice "$target_prompt" wl_target || return 0
             [[ -z "$wl_target" && -n "$default_target" ]] && wl_target="$default_target"
-            if is_valid_ssh_wl_target "$wl_target"; then
-                break
+            if [[ "$cat_choice" == "1" ]]; then
+                if is_valid_ssh_wl_target "$wl_target" && [[ "$wl_target" == */* ]]; then
+                    break
+                fi
+                echo -e "${RED}网段格式无效：必须包含合法 CIDR 掩码前缀（如 10.1.1.0/24 或 fd00::/64，禁止空格）。${PLAIN}"
+            else
+                if is_valid_ssh_wl_target "$wl_target" && [[ "$wl_target" != */* ]]; then
+                    break
+                fi
+                echo -e "${RED}单 IP 格式无效：请输入单个合法 IPv4 或 IPv6 地址（不含掩码、空格或非法字符）。${PLAIN}"
             fi
-            echo -e "${RED}IP / 网段格式无效：请输入合法的单个 IPv4/IPv6 或 CIDR 网段（严禁空格或非法字符）。${PLAIN}"
         done
 
         local new_entry="${wl_user}@${wl_target}"
@@ -1548,18 +1579,23 @@ config_ssh_whitelist() {
         if [[ $is_dup -eq 1 ]]; then
             echo -e "${YELLOW}条目 ${new_entry} 已在白名单中，已自动跳过重复添加。${PLAIN}"
         else
-            local cat_exists=0 c=""
-            for c in "${cat_order[@]}"; do
-                [[ "$c" == "$cur_cat" ]] && cat_exists=1
-            done
-            [[ $cat_exists -eq 0 ]] && cat_order+=("$cur_cat")
+            # 第 4 步：可选添加备注（默认不添加）
+            local wl_note=""
+            read_menu_choice "请输入该条目的备注说明（可选，直接回车默认不添加备注）: " wl_note || return 0
+            wl_note="${wl_note//[$'\t\r\n']/ }"
+
             rule_cats+=("$cur_cat")
             rule_entries+=("$new_entry")
+            rule_notes+=("$wl_note")
             added_any=1
-            echo -e "${GREEN}已暂存白名单规则：[${cur_cat}] AllowUsers ${new_entry}${PLAIN}"
+            if [[ -n "$wl_note" ]]; then
+                echo -e "${GREEN}已暂存白名单规则：[${cur_cat}] AllowUsers ${new_entry}（备注：${wl_note}）${PLAIN}"
+            else
+                echo -e "${GREEN}已暂存白名单规则：[${cur_cat}] AllowUsers ${new_entry}${PLAIN}"
+            fi
         fi
 
-        # 循环询问是否继续添加
+        # 第 5 步：循环询问是否继续添加
         local cont=""
         while true; do
             read_menu_choice "是否继续添加下一条白名单规则？(y/n，输入 n 结束添加并进入下一步): " cont || cont="n"
@@ -1597,7 +1633,7 @@ config_ssh_whitelist() {
         # 强制回到全局上下文，防止被更早 drop-in 中未闭合的 Match 块静默吞掉（U02）
         echo "Match all"
         local cat_idx=0 cat_name="" i=0
-        for cat_name in "${cat_order[@]}"; do
+        for cat_name in "按网段添加" "按单IP添加"; do
             local has_items=0
             for i in "${!rule_entries[@]}"; do
                 if [[ "${rule_cats[$i]}" == "$cat_name" ]]; then
@@ -1612,6 +1648,7 @@ config_ssh_whitelist() {
             echo "# ${cat_idx}. ${cat_name}"
             for i in "${!rule_entries[@]}"; do
                 if [[ "${rule_cats[$i]}" == "$cat_name" ]]; then
+                    [[ -n "${rule_notes[$i]}" ]] && echo "# ${rule_notes[$i]}"
                     echo "AllowUsers ${rule_entries[$i]}"
                 fi
             done
