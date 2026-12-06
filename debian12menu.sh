@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.5.0"
+SCRIPT_VERSION="1.6.0"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -1719,6 +1719,119 @@ config_ssh_whitelist() {
     esac
 }
 
+# 2.3.4 查看 SSH配置（一键展示监听端口、登陆方式与白名单状态）
+config_ssh_view_status() {
+    require_root || return 1
+
+    if ! command -v sshd >/dev/null 2>&1; then
+        echo -e "${RED}错误：未检测到 sshd 命令。${PLAIN}"
+        return 1
+    fi
+
+    local sshd_dump=""
+    sshd_dump="$(sshd -T 2>/dev/null || true)"
+    if [[ -z "$sshd_dump" ]]; then
+        echo -e "${RED}错误：执行 sshd -T 获取实时配置失败，请先使用 sshd -t 排查配置文件语法。${PLAIN}"
+        return 1
+    fi
+
+    echo ""
+    echo -e "${CYAN}========================================${PLAIN}"
+    echo -e "${CYAN}        2.3.4 当前 SSH 实时生效配置      ${PLAIN}"
+    echo -e "${CYAN}========================================${PLAIN}"
+
+    # 1. 当前 SSH 监听端口与监听地址
+    local -a ports=() addrs=()
+    local line=""
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && ports+=("$line")
+    done < <(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="port"{print $2}')
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && addrs+=("$line")
+    done < <(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="listenaddress"{print $2}')
+
+    echo -e "${CYAN}1. 当前 SSH 监听端口与地址：${PLAIN}"
+    if (( ${#ports[@]} > 0 )); then
+        echo -e "   监听端口: ${GREEN}${ports[*]}${PLAIN}"
+    else
+        echo -e "   监听端口: ${YELLOW}未知${PLAIN}"
+    fi
+    if (( ${#addrs[@]} > 0 )); then
+        echo -e "   监听地址: ${GREEN}${addrs[*]}${PLAIN}"
+    else
+        echo -e "   监听地址: ${GREEN}0.0.0.0 / ::（默认全部接口）${PLAIN}"
+    fi
+
+    # 2. 当前使用的登陆方式
+    local pubkey_auth="" pass_auth="" kbd_auth="" root_login="" auth_summary=""
+    pubkey_auth="$(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="pubkeyauthentication"{print tolower($2); exit}')"
+    pass_auth="$(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="passwordauthentication"{print tolower($2); exit}')"
+    kbd_auth="$(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="kbdinteractiveauthentication"{print tolower($2); exit}')"
+    root_login="$(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="permitrootlogin"{print tolower($2); exit}')"
+
+    local pass_effective="no"
+    [[ "$pass_auth" == "yes" || "$kbd_auth" == "yes" ]] && pass_effective="yes"
+
+    if [[ "$pubkey_auth" == "yes" && "$pass_effective" == "no" ]]; then
+        auth_summary="${GREEN}仅密钥登录${PLAIN}"
+    elif [[ "$pubkey_auth" == "no" && "$pass_effective" == "yes" ]]; then
+        auth_summary="${YELLOW}仅密码登录${PLAIN}"
+    elif [[ "$pubkey_auth" == "yes" && "$pass_effective" == "yes" ]]; then
+        auth_summary="${CYAN}密钥 + 密码混合登录${PLAIN}"
+    else
+        auth_summary="${RED}异常（密码与密钥登录均已关闭，请立即检查！）${PLAIN}"
+    fi
+
+    echo ""
+    echo -e "${CYAN}2. 当前使用的登陆方式：${PLAIN}"
+    echo -e "   综合判定: ${auth_summary}"
+    echo -e "   PubkeyAuthentication   = ${GREEN}${pubkey_auth:-未知}${PLAIN}"
+    echo -e "   PasswordAuthentication = ${GREEN}${pass_auth:-未知}${PLAIN}"
+    echo -e "   PermitRootLogin        = ${GREEN}${root_login:-未知}${PLAIN}"
+
+    # 3. 当前 SSH 白名单配置
+    echo ""
+    echo -e "${CYAN}3. 当前 SSH 白名单配置：${PLAIN}"
+    if [[ -f /etc/ssh/sshd_config ]] && grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
+        echo -e "   子配置目录 Include: ${GREEN}已启用 (/etc/ssh/sshd_config.d/*.conf)${PLAIN}"
+    else
+        echo -e "   子配置目录 Include: ${RED}未启用（警告：99-whitelist.conf 等子配置将不会生效）${PLAIN}"
+    fi
+    local wl_file="/etc/ssh/sshd_config.d/99-whitelist.conf"
+    local has_any_wl=0
+
+    if [[ -f "$wl_file" ]] && grep -qiE '^[[:space:]]*(AllowUsers|DenyUsers)[[:space:]]+' "$wl_file" 2>/dev/null; then
+        has_any_wl=1
+        echo -e "   ${GREEN}已启用白名单文件 (${wl_file})：${PLAIN}"
+        echo "   ----------------------------------------"
+        sed 's/^/   /' "$wl_file"
+        echo "   ----------------------------------------"
+    fi
+
+    local other_rules="" f=""
+    for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+        [[ -f "$f" ]] || continue
+        [[ "$f" == "$wl_file" ]] && continue
+        local hits=""
+        hits="$(grep -niE '^[[:space:]]*(AllowUsers|DenyUsers)[[:space:]]+' "$f" 2>/dev/null || true)"
+        if [[ -n "$hits" ]]; then
+            while IFS= read -r line; do
+                [[ -n "$line" ]] && other_rules+="   ${f}:${line}"$'\n'
+            done <<< "$hits"
+        fi
+    done
+    if [[ -n "$other_rules" ]]; then
+        has_any_wl=1
+        echo -e "   ${YELLOW}其他 SSH 配置文件中的 AllowUsers / DenyUsers 规则：${PLAIN}"
+        printf '%s' "$other_rules"
+    fi
+
+    if (( !has_any_wl )); then
+        echo -e "   ${YELLOW}未配置 SSH IP 白名单（当前允许所有来源 IP 访问）${PLAIN}"
+    fi
+    echo -e "${CYAN}========================================${PLAIN}"
+}
+
 # 2.4 设定定时重启
 config_scheduled_reboot() {
     require_root || return 1
@@ -3420,11 +3533,12 @@ menu_config_ssh() {
         echo "  1. 修改 SSH 端口"
         echo "  2. 修改 SSH 登陆方式（密码/密钥）"
         echo "  3. 配置 SSH 登录白名单"
+        echo "  4. 查看 SSH配置"
         echo "----------------------------------------"
         echo "  0. 返回配置类菜单"
         echo -e "${CYAN}========================================${PLAIN}"
         local ssh_choice=""
-        read_menu_choice "请输入选项 [0-3]: " ssh_choice || return 0
+        read_menu_choice "请输入选项 [0-4]: " ssh_choice || return 0
 
         case "$ssh_choice" in
             1)
@@ -3439,11 +3553,15 @@ menu_config_ssh() {
                 run_or_preview "2.3.3 配置 SSH 登录白名单" config_ssh_whitelist
                 pause_and_continue
                 ;;
+            4)
+                run_or_preview "2.3.4 查看 SSH配置" config_ssh_view_status
+                pause_and_continue
+                ;;
             0)
                 return 0
                 ;;
             *)
-                echo -e "${RED}无效输入，请输入 0-3 之间的数字。${PLAIN}"
+                echo -e "${RED}无效输入，请输入 0-4 之间的数字。${PLAIN}"
                 ;;
         esac
     done
@@ -3590,6 +3708,426 @@ menu_software() {
 }
 
 # ==============================================================================
+# 5. 快捷检查类 - 功能实现与菜单（tcpdump 引导抓包）
+# ==============================================================================
+
+# 通用引导：列出本机可用网卡并选择监听网卡（结果存入全局变量 _TCPDUMP_IFACE）
+_tcpdump_select_iface() {
+    _TCPDUMP_IFACE="any"
+    local -a ifaces=()
+    local dev=""
+    if command -v ip >/dev/null 2>&1; then
+        while IFS= read -r dev; do
+            [[ -n "$dev" ]] && ifaces+=("$dev")
+        done < <(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1)
+    fi
+
+    echo ""
+    if (( ${#ifaces[@]} > 0 )); then
+        echo -e "${CYAN}当前本机可用网卡：${GREEN}${ifaces[*]} any${PLAIN}"
+    else
+        echo -e "${CYAN}可用监听网卡：${GREEN}any${PLAIN}"
+    fi
+
+    local chosen=""
+    while true; do
+        read_menu_choice "请输入要监听的网卡名称（回车默认 any 监听全网卡）: " chosen || return 1
+        [[ -z "$chosen" ]] && chosen="any"
+        if [[ "$chosen" == "any" ]]; then
+            _TCPDUMP_IFACE="any"
+            return 0
+        fi
+        if [[ "$chosen" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+            if (( ${#ifaces[@]} == 0 )); then
+                _TCPDUMP_IFACE="$chosen"
+                return 0
+            fi
+            local ok=0
+            for dev in "${ifaces[@]}"; do
+                [[ "$dev" == "$chosen" ]] && ok=1
+            done
+            if (( ok )); then
+                _TCPDUMP_IFACE="$chosen"
+                return 0
+            fi
+            echo -e "${RED}未找到网卡 '${chosen}'，请从上方可用网卡列表中选择或直接回车使用 any。${PLAIN}"
+        else
+            echo -e "${RED}网卡名称格式无效，请重新输入或直接回车使用 any。${PLAIN}"
+        fi
+    done
+}
+
+# 校验单端口或逗号分隔多端口（如 8622 或 80,443），全部为 1~65535 纯数字
+_tcpdump_validate_ports() {
+    local raw="$1"
+    [[ -n "$raw" ]] || return 1
+    [[ "$raw" =~ ,[[:space:]]*$ ]] && return 1
+    local IFS=','
+    local items=() p=""
+    read -ra items <<< "$raw"
+    (( ${#items[@]} > 0 )) || return 1
+    for p in "${items[@]}"; do
+        p="${p//[[:space:]]/}"
+        if [[ ! "$p" =~ ^[1-9][0-9]*$ ]] || (( p < 1 || p > 65535 )); then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# 预览完整 tcpdump 命令并在确认后安全执行（Ctrl+C 仅停止抓包，不退出外层菜单脚本）
+_tcpdump_run_preview_and_exec() {
+    local iface="$1"
+    shift
+    local -a cmd=(tcpdump -nn -i "$iface")
+    if (( $# > 0 )); then
+        cmd+=("$@")
+    fi
+
+    echo ""
+    echo -e "${CYAN}即将执行抓包命令：${PLAIN}"
+    echo -e "  ${GREEN}${cmd[*]}${PLAIN}"
+    echo -e "${YELLOW}提示：开始抓包后，按 Ctrl+C 可随时停止并返回菜单。${PLAIN}"
+
+    local go=""
+    read_menu_choice "确认开始抓包？直接回车开始，输入 n 取消 [Y/n]: " go || return 0
+    case "${go,,}" in
+        ""|y|yes) ;;
+        *)
+            echo -e "${YELLOW}已取消本次抓包。${PLAIN}"
+            return 0
+            ;;
+    esac
+
+    echo -e "${CYAN}正在抓包中（按 Ctrl+C 停止）...${PLAIN}"
+    echo "----------------------------------------"
+    trap ':' INT QUIT
+    ( trap - INT QUIT; exec "${cmd[@]}" ) || true
+    trap - INT QUIT
+    echo "----------------------------------------"
+    echo -e "${GREEN}抓包已结束。${PLAIN}"
+}
+
+# 5.1.1 按端口抓包
+tcpdump_by_port() {
+    require_root || return 1
+    _tcpdump_select_iface || return 0
+
+    local raw_ports=""
+    while true; do
+        read_menu_choice "请输入要抓取的端口号（支持单端口如 8622 或多端口如 80,443）: " raw_ports || return 0
+        if _tcpdump_validate_ports "$raw_ports"; then
+            break
+        fi
+        echo -e "${RED}端口格式无效：请输入 1~65535 之间的数字，多端口用英文逗号分隔（如 80,443）。${PLAIN}"
+    done
+
+    echo ""
+    echo -e "${CYAN}请选择端口方向：${PLAIN}"
+    echo "  1. 双向（源或目的端口，默认）"
+    echo "  2. 仅源端口 (src port)"
+    echo "  3. 仅目的端口 (dst port)"
+    local dir_choice=""
+    read_menu_choice "请输入方向选项 [1-3]（回车默认 1）: " dir_choice || return 0
+    [[ -z "$dir_choice" ]] && dir_choice="1"
+
+    local -a dir_prefix=()
+    case "$dir_choice" in
+        1) dir_prefix=(port) ;;
+        2) dir_prefix=(src port) ;;
+        3) dir_prefix=(dst port) ;;
+        *)
+            echo -e "${YELLOW}输入非 1-3，默认按双向 (port) 处理。${PLAIN}"
+            dir_prefix=(port)
+            ;;
+    esac
+
+    local IFS=','
+    local -a port_list=() bpf=()
+    read -ra port_list <<< "$raw_ports"
+    if (( ${#port_list[@]} == 1 )); then
+        bpf=("${dir_prefix[@]}" "${port_list[0]//[[:space:]]/}")
+    else
+        bpf+=("(")
+        local i
+        for i in "${!port_list[@]}"; do
+            (( i > 0 )) && bpf+=(or)
+            bpf+=("${dir_prefix[@]}" "${port_list[$i]//[[:space:]]/}")
+        done
+        bpf+=(")")
+    fi
+
+    _tcpdump_run_preview_and_exec "$_TCPDUMP_IFACE" "${bpf[@]}"
+}
+
+# 5.1.2 按协议抓包
+tcpdump_by_proto() {
+    require_root || return 1
+    _tcpdump_select_iface || return 0
+
+    echo ""
+    echo -e "${CYAN}请选择要抓取的协议类型：${PLAIN}"
+    echo "  1. TCP"
+    echo "  2. UDP"
+    echo "  3. ICMP"
+    echo "  4. 自定义协议名（如 arp / icmp6 / esp / gre）"
+    echo "  0. 取消返回"
+    local p_choice=""
+    read_menu_choice "请输入选项 [0-4]: " p_choice || return 0
+
+    local -a bpf=()
+    case "$p_choice" in
+        1) bpf=(tcp) ;;
+        2) bpf=(udp) ;;
+        3) bpf=("(" icmp or icmp6 ")") ;;
+        4)
+            local custom_proto=""
+            while true; do
+                read_menu_choice "请输入协议名称（仅限字母、数字或连字符，如 arp）: " custom_proto || return 0
+                if [[ "$custom_proto" =~ ^[A-Za-z0-9-]+$ ]]; then
+                    bpf=("${custom_proto,,}")
+                    break
+                fi
+                echo -e "${RED}协议名格式无效，请重新输入。${PLAIN}"
+            done
+            ;;
+        0)
+            echo -e "${YELLOW}已取消抓包。${PLAIN}"
+            return 0
+            ;;
+        *)
+            echo -e "${RED}无效输入，操作已取消。${PLAIN}"
+            return 1
+            ;;
+    esac
+
+    _tcpdump_run_preview_and_exec "$_TCPDUMP_IFACE" "${bpf[@]}"
+}
+
+# 5.1.3 按源目地址抓包
+tcpdump_by_addr() {
+    require_root || return 1
+    _tcpdump_select_iface || return 0
+
+    local target_addr=""
+    while true; do
+        read_menu_choice "请输入目标 IP 或 CIDR 网段（如 1.2.3.4 或 10.1.1.0/24）: " target_addr || return 0
+        if is_valid_ssh_wl_target "$target_addr"; then
+            break
+        fi
+        echo -e "${RED}地址格式无效：请输入合法的单个 IPv4/IPv6 或 CIDR 网段。${PLAIN}"
+    done
+
+    echo ""
+    echo -e "${CYAN}请选择地址方向：${PLAIN}"
+    echo "  1. 双向（源或目的地址，默认）"
+    echo "  2. 仅源地址 (src)"
+    echo "  3. 仅目的地址 (dst)"
+    local dir_choice=""
+    read_menu_choice "请输入方向选项 [1-3]（回车默认 1）: " dir_choice || return 0
+    [[ -z "$dir_choice" ]] && dir_choice="1"
+
+    local addr_type="host"
+    [[ "$target_addr" == */* ]] && addr_type="net"
+
+    local -a bpf=()
+    case "$dir_choice" in
+        1) bpf=("$addr_type" "$target_addr") ;;
+        2) bpf=(src "$addr_type" "$target_addr") ;;
+        3) bpf=(dst "$addr_type" "$target_addr") ;;
+        *)
+            echo -e "${YELLOW}输入非 1-3，默认按双向处理。${PLAIN}"
+            bpf=("$addr_type" "$target_addr")
+            ;;
+    esac
+
+    _tcpdump_run_preview_and_exec "$_TCPDUMP_IFACE" "${bpf[@]}"
+}
+
+# 5.1.4 组合条件抓包（三项条件均支持直接回车或空格跳过为 any）
+tcpdump_by_combo() {
+    require_root || return 1
+    _tcpdump_select_iface || return 0
+
+    local -a bpf=()
+    local has_cond=0
+
+    # 条件 1：协议类型
+    local c_proto=""
+    while true; do
+        read_menu_choice "条件 1 - 请输入协议类型（如 tcp / udp / icmp，回车或空格跳过为 any）: " c_proto || return 0
+        if [[ -z "$c_proto" ]]; then
+            break
+        fi
+        if [[ "$c_proto" =~ ^[A-Za-z0-9-]+$ ]]; then
+            c_proto="${c_proto,,}"
+            if [[ "$c_proto" == "icmp" ]]; then
+                bpf+=("(" icmp or icmp6 ")")
+            else
+                bpf+=("$c_proto")
+            fi
+            has_cond=1
+            break
+        fi
+        echo -e "${RED}协议名格式无效，请输入如 tcp / udp / icmp，或直接回车跳过。${PLAIN}"
+    done
+
+    # 条件 2：来源或目的 IP / 网段
+    local c_addr=""
+    while true; do
+        read_menu_choice "条件 2 - 请输入来源或目的 IP / 网段（如 10.1.1.0/24，回车或空格跳过为 any）: " c_addr || return 0
+        if [[ -z "$c_addr" ]]; then
+            break
+        fi
+        if is_valid_ssh_wl_target "$c_addr"; then
+            (( has_cond )) && bpf+=(and)
+            if [[ "$c_addr" == */* ]]; then
+                bpf+=(net "$c_addr")
+            else
+                bpf+=(host "$c_addr")
+            fi
+            has_cond=1
+            break
+        fi
+        echo -e "${RED}IP / 网段格式无效，请重新输入或直接回车跳过。${PLAIN}"
+    done
+
+    # 条件 3：端口号
+    local c_port=""
+    while true; do
+        read_menu_choice "条件 3 - 请输入端口号（如 443 或 80,443，回车或空格跳过为 any）: " c_port || return 0
+        if [[ -z "$c_port" ]]; then
+            break
+        fi
+        if _tcpdump_validate_ports "$c_port"; then
+            (( has_cond )) && bpf+=(and)
+            local IFS=','
+            local -a plist=()
+            read -ra plist <<< "$c_port"
+            if (( ${#plist[@]} == 1 )); then
+                bpf+=(port "${plist[0]//[[:space:]]/}")
+            else
+                bpf+=("(")
+                local i
+                for i in "${!plist[@]}"; do
+                    (( i > 0 )) && bpf+=(or)
+                    bpf+=(port "${plist[$i]//[[:space:]]/}")
+                done
+                bpf+=(")")
+            fi
+            has_cond=1
+            break
+        fi
+        echo -e "${RED}端口格式无效，请输入 1~65535 纯数字（多端口逗号分隔），或直接回车跳过。${PLAIN}"
+    done
+
+    if (( !has_cond )); then
+        echo -e "${YELLOW}提示：未设置过滤条件，将抓取所选网卡全部流量。${PLAIN}"
+        local all_confirm=""
+        read_menu_choice "是否继续抓取全部流量？[y/N]: " all_confirm || return 0
+        case "${all_confirm,,}" in
+            y|yes) ;;
+            *)
+                echo -e "${YELLOW}已取消本次抓包。${PLAIN}"
+                return 0
+                ;;
+        esac
+    fi
+
+    _tcpdump_run_preview_and_exec "$_TCPDUMP_IFACE" "${bpf[@]}"
+}
+
+# 5.1 tcpdump抓包细分菜单（自动检测并安装 tcpdump，独立循环）
+quick_tcpdump_menu() {
+    if [[ "$PREVIEW_MODE" -eq 0 ]]; then
+        require_root || return 1
+        if ! command -v tcpdump >/dev/null 2>&1; then
+            echo -e "${YELLOW}未检测到 tcpdump，正在自动安装...${PLAIN}"
+            if ! apt-get update || ! DEBIAN_FRONTEND=noninteractive apt-get install -y tcpdump; then
+                echo -e "${RED}自动安装 tcpdump 失败，请检查软件源或网络状态。${PLAIN}"
+                pause_and_continue
+                return 1
+            fi
+            if ! command -v tcpdump >/dev/null 2>&1; then
+                echo -e "${RED}安装完成后仍未检测到 tcpdump 命令。${PLAIN}"
+                pause_and_continue
+                return 1
+            fi
+            echo -e "${GREEN}tcpdump 安装成功，正在进入抓包向导...${PLAIN}"
+        fi
+    fi
+
+    while true; do
+        echo ""
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo -e "${CYAN}           5.1 tcpdump抓包 菜单         ${PLAIN}"
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo "  1. 按端口抓包"
+        echo "  2. 按协议抓包"
+        echo "  3. 按源目地址抓包"
+        echo "  4. 组合条件抓包"
+        echo "----------------------------------------"
+        echo "  0. 返回快捷检查类菜单"
+        echo -e "${CYAN}========================================${PLAIN}"
+        local td_choice=""
+        read_menu_choice "请输入选项 [0-4]: " td_choice || return 0
+
+        case "$td_choice" in
+            1)
+                run_or_preview "5.1.1 按端口抓包" tcpdump_by_port
+                pause_and_continue
+                ;;
+            2)
+                run_or_preview "5.1.2 按协议抓包" tcpdump_by_proto
+                pause_and_continue
+                ;;
+            3)
+                run_or_preview "5.1.3 按源目地址抓包" tcpdump_by_addr
+                pause_and_continue
+                ;;
+            4)
+                run_or_preview "5.1.4 组合条件抓包" tcpdump_by_combo
+                pause_and_continue
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0-4 之间的数字。${PLAIN}"
+                ;;
+        esac
+    done
+}
+
+# 5. 快捷检查类菜单
+menu_quick_check() {
+    while true; do
+        echo ""
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo -e "${CYAN}           5. 快捷检查类 菜单           ${PLAIN}"
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo "  1. tcpdump抓包"
+        echo "----------------------------------------"
+        echo "  0. 返回主菜单"
+        echo -e "${CYAN}========================================${PLAIN}"
+        local qc_choice=""
+        read_menu_choice "请输入选项 [0-1]: " qc_choice || return 0
+
+        case "$qc_choice" in
+            1)
+                quick_tcpdump_menu
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0 或 1。${PLAIN}"
+                ;;
+        esac
+    done
+}
+
+# ==============================================================================
 # 主菜单
 # ==============================================================================
 main_menu() {
@@ -3605,12 +4143,13 @@ main_menu() {
         echo "  2. 配置类"
         echo "  3. 系统类"
         echo "  4. 常用软件类"
+        echo "  5. 快捷检查类"
         echo "----------------------------------------"
         echo "  9. 更新本菜单脚本到最新版"
         echo "  0. 退出脚本"
         echo -e "${GREEN}========================================${PLAIN}"
         local choice=""
-        read_menu_choice "请输入选项 [0-4, 9]: " choice || exit 0
+        read_menu_choice "请输入选项 [0-5, 9]: " choice || exit 0
 
         case "$choice" in
             1)
@@ -3625,6 +4164,9 @@ main_menu() {
             4)
                 menu_software
                 ;;
+            5)
+                menu_quick_check
+                ;;
             9)
                 run_or_preview "9. 更新本菜单脚本到最新版" update_self
                 pause_and_continue
@@ -3634,7 +4176,7 @@ main_menu() {
                 exit 0
                 ;;
             *)
-                echo -e "${RED}无效输入，请输入 0-4 或 9。${PLAIN}"
+                echo -e "${RED}无效输入，请输入 0-5 或 9。${PLAIN}"
                 ;;
         esac
     done

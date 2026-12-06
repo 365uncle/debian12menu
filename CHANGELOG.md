@@ -30,7 +30,7 @@
 | :--- | :--- | :--- | :--- |
 | 2.1 | 修改系统名称（同步更新 `/etc/hosts`） | `config_change_hostname` | ✅ 已完成 |
 | 2.2 | 安装常用依赖 | `config_install_deps` | ✅ 已完成 |
-| 2.3 | SSH相关（二级子菜单：修改 SSH 端口 / 修改 SSH 登陆方式 / 配置 SSH 登录白名单） | `menu_config_ssh` | ✅ 已完成 |
+| 2.3 | SSH相关（二级子菜单：修改 SSH 端口 / 修改 SSH 登陆方式 / 配置 SSH 登录白名单 / 查看 SSH配置） | `menu_config_ssh` | ✅ 已完成 |
 | 2.4 | 设定定时重启（每日 / 每周 / 每月，默认北京时间） | `config_scheduled_reboot` | ✅ 已完成 |
 | 2.5 | 修改系统时区（CST, +8） | `config_set_timezone` | ✅ 已完成 |
 
@@ -51,10 +51,23 @@
 | 4.6 | IP 净化 - 节点 | `software_ip_purify_node` | ✅ 已完成 |
 | 4.7 | WireGuard 隧道配置助手（三级子菜单） | `software_wireguard` | ✅ 已完成 |
 
+### 5. 快捷检查类 (`menu_quick_check`)
+| 编号 | 功能名称 | 函数名 | 状态 |
+| :--- | :--- | :--- | :--- |
+| 5.1 | tcpdump抓包（三级子菜单：按端口 / 按协议 / 按源目地址 / 组合条件抓包） | `quick_tcpdump_menu` | ✅ 已完成 |
+
 ---
 
 ## 二、完整版本迭代记录
 
+- **v1.6.0** (`2026-12-07`)
+  - 主菜单新增第 `5` 大类【5. 快捷检查类】（`menu_quick_check`）及 `5.1 tcpdump抓包` 全引导三级子菜单（`quick_tcpdump_menu`）：
+    - 进入 `tcpdump抓包` 时自动检测 `command -v tcpdump`，缺失则自动 `apt-get install -y tcpdump`，已安装直接跳过。
+    - 提供 `1. 按端口抓包`（支持单/多端口与双向/源/目的）、`2. 按协议抓包`（TCP/UDP/ICMP/自定义）、`3. 按源目地址抓包`（IPv4/IPv6/CIDR 与方向）、`4. 组合条件抓包`（协议/地址/端口均支持回车或空格跳过为 `any`，全跳过前二次确认）。
+    - 全程问答式引导（自动列出可用网卡默认 `any`）、执行前预览完整 `tcpdump` 命令、抓包期间隔离 `Ctrl+C`（仅停止抓包不退出脚本），结束后停留本子菜单。
+  - 在【2. 配置类 -> 3. SSH相关】新增第 `4` 项 `4. 查看 SSH配置`（`config_ssh_view_status`）：
+    - 基于 `sshd -T` 与配置文件一键展示实时监听端口/地址、综合判定的登陆方式（仅密钥 / 仅密码 / 混合登录 + 参数明细）及当前 SSH 白名单完整内容（未配置时给出明确提示），查看完毕停留在 `SSH相关` 子菜单。
+  - 同步更新 `LOGIC_TREE.md` 与 `CHANGELOG.md`（保持 `README.md` 首页不变）。
 - **v1.5.0** (`2026-12-06`)
   - 重构【2. 配置类】菜单层级：收拢为 5 项（`1. 修改系统名称`、`2. 安装常用依赖`、`3. SSH相关`、`4. 设定定时重启`、`5. 修改系统时区（CST, +8）`），新增独立循环二级子菜单 `2.3 SSH相关`（`menu_config_ssh`），包含：
     - `1. 修改 SSH 端口`（`config_change_ssh_port`）
@@ -62,8 +75,8 @@
     - `3. 配置 SSH 登录白名单`（`config_ssh_whitelist`，新增）
     - 严格保持在 `SSH相关` 子菜单内循环停留，仅输入 `0` 时返回 `2. 配置类` 菜单。
   - 新增 `config_ssh_whitelist`、`is_valid_ssh_wl_target` 与 `_ssh_wl_trap_rollback`：
-    - 统一写入 `/etc/ssh/sshd_config.d/99-whitelist.conf`（不改动主配置），采用多行分段中文注释格式（`# 1. 内网组网段`、`# 2. 外部跳板/救命单 IP` 或自定义备注），不生成空分类块。
-    - 前置展示当前连接来源 IP（`$SSH_CONNECTION`）、本机 `wg0` `/24` 网段参考及 `/etc/ssh/` 下潜在 `AllowUsers`/`DenyUsers` 冲突提醒；支持重新配置、追加条目、清空关闭。
+    - 统一写入 `/etc/ssh/sshd_config.d/99-whitelist.conf`（不改动主配置），首行注释后固定写入 `Match all` 强制回到全局上下文（防止被更早 drop-in 未闭合 `Match` 块吞掉），采用多行分段中文注释格式（`# 1. 内网组网段`、`# 2. 外部跳板/救命单 IP` 或自定义备注），不生成空分类块。
+    - 前置校验主配置 `Include /etc/ssh/sshd_config.d/*.conf`（缺失则中止防虚假生效），展示当前连接来源 IP（`$SSH_CONNECTION`）、本机 `wg0` `/24` 网段参考及 `/etc/ssh/` 下潜在 `AllowUsers`/`DenyUsers`/`Match` 冲突提醒；支持重新配置、追加条目、清空关闭。
     - 循环引导式录入并支持预览完整配置；采用 `sshd -t` 语法预检 → `systemctl reload ssh` 平滑重载 → 新窗口登录确认（非 `y`/`Y` 或信号中断均自动撤销恢复原状）双保险防失联机制。
   - 同步更新 `LOGIC_TREE.md` 与 `CHANGELOG.md`（保持 `README.md` 首页不变）。
 - **v1.4.1** (`2026-12-01`)
