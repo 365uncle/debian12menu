@@ -6,7 +6,7 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.6.2"
+SCRIPT_VERSION="1.6.3"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
@@ -344,39 +344,83 @@ set_ssh_ports() {
     insert_sshd_global_lines "$port_lines"
 }
 
-# 统一覆盖主配置及 .d/*.conf 中的 PasswordAuthentication / PubkeyAuthentication
-set_ssh_auth_options() {
-    local pass_val="$1"
-    local pubkey_val="$2"
-    local auth_lines
-    auth_lines="PasswordAuthentication ${pass_val}"$'\n'"PubkeyAuthentication ${pubkey_val}"
+# 统一写入高优先级独立认证配置文件 /etc/ssh/sshd_config.d/00-auth-mode.conf，并清理其他配置中的冲突覆盖项（保留 99-whitelist.conf 不动）
+apply_ssh_auth_mode_conf() {
+    local pubkey_val="$1"
+    local pass_val="$2"
+    local root_login_val="$3"
+    local auth_file="/etc/ssh/sshd_config.d/00-auth-mode.conf"
+    local wl_file="/etc/ssh/sshd_config.d/99-whitelist.conf"
 
-    sed -i -E '/^[[:space:]]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn]|[Pp][Uu][Bb][Kk][Ee][Yy][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn])[[:space:]]+/d' /etc/ssh/sshd_config
-    if [[ -d /etc/ssh/sshd_config.d ]]; then
-        local conf
-        for conf in /etc/ssh/sshd_config.d/*.conf; do
-            [[ -f "$conf" ]] || continue
-            sed -i -E '/^[[:space:]]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn]|[Pp][Uu][Bb][Kk][Ee][Yy][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn])[[:space:]]+/d' "$conf"
-        done
+    local strip_re='^[[:space:]]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn]|[Pp][Uu][Bb][Kk][Ee][Yy][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn]|[Pp][Ee][Rr][Mm][Ii][Tt][Rr][Oo][Oo][Tt][Ll][Oo][Gg][Ii][Nn]|[Kk][Bb][Dd][Ii][Nn][Tt][Ee][Rr][Aa][Cc][Tt][Ii][Vv][Ee][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn]|[Cc][Hh][Aa][Ll][Ll][Ee][Nn][Gg][Ee][Rr][Ee][Ss][Pp][Oo][Nn][Ss][Ee][Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ii][Oo][Nn])[[:space:]]+'
+
+    # 清理主配置与其他 drop-in 中的旧覆盖项（严格保留 99-whitelist.conf）
+    if [[ -f /etc/ssh/sshd_config ]]; then
+        sed -i -E "/${strip_re}/d" /etc/ssh/sshd_config || return 1
+        # 确保主配置包含 Include /etc/ssh/sshd_config.d/*.conf，使 00-auth-mode.conf 必定生效
+        if ! grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
+            insert_sshd_global_lines "Include /etc/ssh/sshd_config.d/*.conf" || return 1
+        fi
     fi
 
-    insert_sshd_global_lines "$auth_lines"
+    mkdir -p /etc/ssh/sshd_config.d || return 1
+    local conf=""
+    for conf in /etc/ssh/sshd_config.d/*.conf; do
+        [[ -f "$conf" ]] || continue
+        [[ "$conf" == "$wl_file" || "$conf" == "$auth_file" ]] && continue
+        sed -i -E "/${strip_re}/d" "$conf" || return 1
+    done
+
+    local tmp_auth=""
+    tmp_auth="$(mktemp /tmp/debian12menu_sshauth.XXXXXX 2>/dev/null)" || return 1
+    cat > "$tmp_auth" <<EOF
+# Managed by debian12menu.sh - SSH Auth Mode
+PubkeyAuthentication ${pubkey_val}
+PasswordAuthentication ${pass_val}
+PermitRootLogin ${root_login_val}
+KbdInteractiveAuthentication ${pass_val}
+EOF
+    if ! install -m 644 "$tmp_auth" "$auth_file"; then
+        rm -f "$tmp_auth"
+        return 1
+    fi
+    rm -f "$tmp_auth"
 }
 
-# 统一覆盖主配置及 .d/*.conf 中的 PermitRootLogin
-set_ssh_root_login() {
-    local val="$1"
+# 格式化输出 SSH 三项核心认证参数及通俗中文注释（供查看配置与切换模式共用）
+print_ssh_auth_params_with_cn() {
+    local pubkey_auth="${1:-未知}"
+    local pass_auth="${2:-未知}"
+    local root_login="${3:-未知}"
 
-    sed -i -E '/^[[:space:]]*[Pp][Ee][Rr][Mm][Ii][Tt][Rr][Oo][Oo][Tt][Ll][Oo][Gg][Ii][Nn][[:space:]]+/d' /etc/ssh/sshd_config
-    if [[ -d /etc/ssh/sshd_config.d ]]; then
-        local conf
-        for conf in /etc/ssh/sshd_config.d/*.conf; do
-            [[ -f "$conf" ]] || continue
-            sed -i -E '/^[[:space:]]*[Pp][Ee][Rr][Mm][Ii][Tt][Rr][Oo][Oo][Tt][Ll][Oo][Gg][Ii][Nn][[:space:]]+/d' "$conf"
-        done
-    fi
+    local pubkey_cn="" pass_cn="" root_cn=""
+    case "$pubkey_auth" in
+        yes) pubkey_cn="# 全局密钥总开关（允许密钥登录）" ;;
+        no)  pubkey_cn="# 全局密钥总开关（禁止密钥登录）" ;;
+        *)   pubkey_cn="# 全局密钥总开关" ;;
+    esac
+    case "$pass_auth" in
+        yes) pass_cn="# 全局密码总开关（允许密码登录）" ;;
+        no)  pass_cn="# 全局密码总开关（禁止密码登录）" ;;
+        *)   pass_cn="# 全局密码总开关" ;;
+    esac
+    case "$root_login" in
+        yes)                                root_cn="# root账号专属规则（允许root用密码+密钥登录）" ;;
+        without-password|prohibit-password) root_cn="# root账号专属规则（禁止root密码登陆）" ;;
+        no)                                 root_cn="# root账号专属规则（彻底禁止root登录）" ;;
+        forced-commands-only)               root_cn="# root账号专属规则（仅允许指定命令密钥登录）" ;;
+        *)                                  root_cn="# root账号专属规则" ;;
+    esac
 
-    insert_sshd_global_lines "PermitRootLogin ${val}"
+    # 动态计算列宽以对齐三行中文注释
+    local max_len=${#pubkey_auth}
+    (( ${#pass_auth} > max_len )) && max_len=${#pass_auth}
+    (( ${#root_login} > max_len )) && max_len=${#root_login}
+    local pad_w=$((max_len + 2))
+
+    printf "   PubkeyAuthentication   = ${GREEN}%-${pad_w}s${PLAIN}%s\n" "$pubkey_auth" "$pubkey_cn"
+    printf "   PasswordAuthentication = ${GREEN}%-${pad_w}s${PLAIN}%s\n" "$pass_auth" "$pass_cn"
+    printf "   PermitRootLogin        = ${GREEN}%-${pad_w}s${PLAIN}%s\n" "$root_login" "$root_cn"
 }
 
 # 根据 sshd -T 实际生效配置，全面追踪公钥认证来源（支持动态命令、CA 证书、自定义 AuthorizedKeysFile、su/sudo 与本地登录用户）
@@ -1106,7 +1150,7 @@ config_change_ssh_port() {
     esac
 }
 
-# 2.3.2 修改 SSH 登陆方式（密码/密钥）（两阶段双保险防锁死）
+# 2.3.2 修改 SSH 登陆方式（密码/密钥）（写入 00-auth-mode.conf 标准化参数 + 防失联自动回退）
 config_toggle_ssh_auth() {
     require_root || return 1
 
@@ -1115,45 +1159,50 @@ config_toggle_ssh_auth() {
         return 1
     fi
 
+    local sshd_dump="" cur_pub="" cur_pass="" cur_root=""
+    sshd_dump="$(sshd -T 2>/dev/null || true)"
+    cur_pub="$(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="pubkeyauthentication"{print tolower($2); exit}')"
+    cur_pass="$(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="passwordauthentication"{print tolower($2); exit}')"
+    cur_root="$(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="permitrootlogin"{print tolower($2); exit}')"
+
     echo -e "${CYAN}[2.3.2] 当前实际生效的 SSH 登录认证状态：${PLAIN}"
-    sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication|kbdinteractiveauthentication) '
+    print_ssh_auth_params_with_cn "$cur_pub" "$cur_pass" "$cur_root"
     echo ""
-    echo "请选择目标登录模式："
-    echo "  1. 切换为仅密钥登录（安全模式：先双开测试，确认后再关密码）"
-    echo "  2. 仅开启密码登录（关闭密钥）"
-    echo "  3. 同时开启密码 + 密钥登录"
+    echo "请选择目标登录模式（将统一写入 /etc/ssh/sshd_config.d/00-auth-mode.conf）："
+    echo "  1. 仅限密钥登录（Pubkey=yes / Password=no / PermitRootLogin=without-password）"
+    echo "  2. 密码 + 密钥登录（Pubkey=yes / Password=yes / PermitRootLogin=yes）"
     echo "  0. 返回上一级"
     local auth_choice=""
-    read_menu_choice "请输入选项 [0-3]: " auth_choice || return 0
+    read_menu_choice "请输入选项 [0-2]: " auth_choice || return 0
 
-    local cur_root_login
-    cur_root_login="$(sshd -T 2>/dev/null | awk 'tolower($1)=="permitrootlogin" {print tolower($2); exit}')"
-
-    local target_pass=""
-    local target_pubkey=""
-    local target_root_login=""
-    local need_two_stage=0
-
+    local target_pubkey="" target_pass="" target_root_login="" mode_desc=""
     case "$auth_choice" in
         1)
-            target_pass="no"
             target_pubkey="yes"
-            need_two_stage=1
-            # 仅当当前为 yes 时收紧为 prohibit-password；若原为 no 则保持 no，绝不放松权限
-            if [[ "$cur_root_login" == "yes" ]]; then
-                target_root_login="prohibit-password"
-                echo -e "${CYAN}提示：当前 PermitRootLogin 为 yes，确认收口时将同步收紧为 prohibit-password（仅允许 root 密钥登录）。${PLAIN}"
+            target_pass="no"
+            target_root_login="without-password"
+            # 无论原值为何，方式 1 一律统一写入 without-password（原为 no 时仅做告知性提示，不阻塞）
+            if [[ "$cur_root" == "no" ]]; then
+                echo -e "${YELLOW}提示：当前 PermitRootLogin 为 no（彻底禁止 root 登录），本次将调整为 without-password（允许 root 使用密钥登录）。${PLAIN}"
             fi
+            mode_desc="仅限密钥登录"
             ;;
         2)
-            target_pass="yes"
-            target_pubkey="no"
-            need_two_stage=1
-            ;;
-        3)
-            target_pass="yes"
+            if [[ "$cur_root" != "yes" ]]; then
+                local root_pw_ack=""
+                read_menu_choice "将同时允许 root 使用密码登录 (PermitRootLogin=yes)，是否继续？[y/N]: " root_pw_ack || return 0
+                case "${root_pw_ack,,}" in
+                    y|yes) ;;
+                    *)
+                        echo -e "${YELLOW}已取消修改。${PLAIN}"
+                        return 0
+                        ;;
+                esac
+            fi
             target_pubkey="yes"
-            need_two_stage=0
+            target_pass="yes"
+            target_root_login="yes"
+            mode_desc="密码 + 密钥登录"
             ;;
         0)
             return 0
@@ -1164,27 +1213,18 @@ config_toggle_ssh_auth() {
             ;;
     esac
 
-    # 若选择关闭密码登录，根据 sshd 实际生效配置追踪并校验可用公钥
+    # 切换“仅限密钥登录”前检查 /root/.ssh/authorized_keys 存在且非空（并兼容完整 sshd 公钥追踪）
     if [[ "$auth_choice" == "1" ]]; then
-        detect_ssh_authorized_keys || return 1
-    fi
-
-    # 若开启密码登录（选项 2 或 3），检查当前 PermitRootLogin 是否会拦截 root 密码登录
-    if [[ "$auth_choice" == "2" || "$auth_choice" == "3" ]]; then
-        if [[ "$cur_root_login" != "yes" ]]; then
-            echo -e "${YELLOW}提示：当前 PermitRootLogin 生效值为 '${cur_root_login:-prohibit-password}'，将阻止 root 用户使用密码登录。${PLAIN}"
-            local root_pw_confirm=""
-            read_menu_choice "是否一并将 PermitRootLogin 设为 yes 以允许 root 密码登录？[y/N]: " root_pw_confirm || root_pw_confirm="N"
-            case "$root_pw_confirm" in
-                y|Y)
-                    target_root_login="yes"
-                    ;;
-            esac
+        if [[ -s /root/.ssh/authorized_keys ]]; then
+            echo -e "${GREEN}已检测到有效公钥文件：/root/.ssh/authorized_keys${PLAIN}"
+        else
+            echo -e "${YELLOW}提示：/root/.ssh/authorized_keys 不存在或为空，正在通过 sshd 生效配置深度追踪其他公钥...${PLAIN}"
+            detect_ssh_authorized_keys || return 1
         fi
     fi
 
     # 完整备份主配置及 .d/*.conf，并注册中断回滚
-    local backup_dir
+    local backup_dir=""
     backup_dir="$(backup_ssh_configs)" || {
         echo -e "${RED}备份 SSH 配置文件失败，已终止操作。${PLAIN}"
         return 1
@@ -1193,43 +1233,10 @@ config_toggle_ssh_auth() {
     _SSH_ACTIVE_BACKUP_DIR="$backup_dir"
     trap 'ssh_trap_rollback' INT TERM HUP
 
-    # 若选择 3（同时开启密码 + 密钥登录），无需关闭旧方式，直接生效
-    if [[ $need_two_stage -eq 0 ]]; then
-        echo -e "${CYAN}正在同时开启密码登录与密钥登录...${PLAIN}"
-        local apply_ok=1
-        set_ssh_auth_options "yes" "yes" || apply_ok=0
-        if [[ $apply_ok -eq 1 && -n "$target_root_login" ]]; then
-            set_ssh_root_login "$target_root_login" || apply_ok=0
-        fi
-        if [[ $apply_ok -eq 0 ]] || ! sshd -t 2>&1 || ! reload_or_restart_ssh_service; then
-            [[ "$_SSH_ABORT" -eq 1 ]] && return 130
-            echo -e "${RED}配置校验或重载失败，正在自动回滚...${PLAIN}"
-            restore_ssh_configs "$backup_dir"
-            reload_or_restart_ssh_service
-            trap - INT TERM HUP
-            rm -rf "$backup_dir"
-            _SSH_ACTIVE_BACKUP_DIR=""
-            return 1
-        fi
+    echo -e "${CYAN}正在写入高优先级配置 /etc/ssh/sshd_config.d/00-auth-mode.conf（${mode_desc}）...${PLAIN}"
+    if ! apply_ssh_auth_mode_conf "$target_pubkey" "$target_pass" "$target_root_login" || ! sshd -t 2>&1 || ! reload_or_restart_ssh_service; then
         [[ "$_SSH_ABORT" -eq 1 ]] && return 130
-        trap - INT TERM HUP
-        rm -rf "$backup_dir"
-        _SSH_ACTIVE_BACKUP_DIR=""
-        echo -e "${GREEN}设置成功！当前最终生效状态：${PLAIN}"
-        sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication) '
-        return 0
-    fi
-
-    # ---------- 第一阶段：过渡双开 ----------
-    echo -e "${CYAN}第一阶段：正在临时同时开启密码登录与密钥登录...${PLAIN}"
-    local stage1_ok=1
-    set_ssh_auth_options "yes" "yes" || stage1_ok=0
-    if [[ $stage1_ok -eq 1 && "$target_root_login" == "yes" ]]; then
-        set_ssh_root_login "yes" || stage1_ok=0
-    fi
-    if [[ $stage1_ok -eq 0 ]] || ! sshd -t 2>&1 || ! reload_or_restart_ssh_service; then
-        [[ "$_SSH_ABORT" -eq 1 ]] && return 130
-        echo -e "${RED}第一阶段配置校验或重载失败，正在自动回滚...${PLAIN}"
+        echo -e "${RED}配置写入、语法校验或重载失败，正在自动回滚至原配置...${PLAIN}"
         restore_ssh_configs "$backup_dir"
         reload_or_restart_ssh_service
         trap - INT TERM HUP
@@ -1240,51 +1247,34 @@ config_toggle_ssh_auth() {
     [[ "$_SSH_ABORT" -eq 1 ]] && return 130
 
     echo ""
-    echo -e "${YELLOW}================================================================${PLAIN}"
-    echo -e "${YELLOW}【重要提示】目标登录方式已临时开启，原登录方式仍保留。${PLAIN}"
-    echo -e "${YELLOW}请不要关闭当前窗口，新开终端测试新方式登录是否成功！${PLAIN}"
-    echo -e "${YELLOW}================================================================${PLAIN}"
-    echo ""
+    echo -e "${YELLOW}====================================================================${PLAIN}"
+    echo -e "${YELLOW}请保持当前窗口不要关闭，立即新开终端窗口测试 SSH 登录连通性！${PLAIN}"
+    echo -e "${YELLOW}====================================================================${PLAIN}"
 
-    # ---------- 第二阶段：人工确认与收口/回滚 ----------
     local confirm=""
-    read_menu_choice "新登录方式测试是否成功？[y/N]: " confirm || confirm="N"
+    read_menu_choice "新窗口是否可登陆？(y/n): " confirm || confirm="n"
     [[ "$_SSH_ABORT" -eq 1 ]] && return 130
 
     case "$confirm" in
         y|Y)
-            echo -e "${CYAN}第二阶段：正在收口配置 (PasswordAuthentication=${target_pass}, PubkeyAuthentication=${target_pubkey}${target_root_login:+, PermitRootLogin=${target_root_login}})...${PLAIN}"
-            local stage2_ok=1
-            set_ssh_auth_options "$target_pass" "$target_pubkey" || stage2_ok=0
-            if [[ $stage2_ok -eq 1 && -n "$target_root_login" ]]; then
-                set_ssh_root_login "$target_root_login" || stage2_ok=0
-            fi
-            if [[ $stage2_ok -eq 0 ]] || ! sshd -t 2>&1 || ! reload_or_restart_ssh_service; then
-                [[ "$_SSH_ABORT" -eq 1 ]] && return 130
-                echo -e "${RED}收口阶段校验或重载失败，正在完整回滚至原配置...${PLAIN}"
-                restore_ssh_configs "$backup_dir"
-                reload_or_restart_ssh_service
-                trap - INT TERM HUP
-                rm -rf "$backup_dir"
-                _SSH_ACTIVE_BACKUP_DIR=""
-                return 1
-            fi
-            [[ "$_SSH_ABORT" -eq 1 ]] && return 130
             trap - INT TERM HUP
             rm -rf "$backup_dir"
             _SSH_ACTIVE_BACKUP_DIR=""
-            echo -e "${GREEN}SSH 登录认证方式修改完成！当前最终生效状态：${PLAIN}"
-            sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication) '
+            echo -e "${GREEN}SSH 登录认证方式已确认保存并生效（${mode_desc}）！当前最终生效状态：${PLAIN}"
+            sshd_dump="$(sshd -T 2>/dev/null || true)"
+            cur_pub="$(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="pubkeyauthentication"{print tolower($2); exit}')"
+            cur_pass="$(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="passwordauthentication"{print tolower($2); exit}')"
+            cur_root="$(printf '%s\n' "$sshd_dump" | awk 'tolower($1)=="permitrootlogin"{print tolower($2); exit}')"
+            print_ssh_auth_params_with_cn "$cur_pub" "$cur_pass" "$cur_root"
             ;;
         *)
-            echo -e "${YELLOW}正在从备份完整还原所有 SSH 配置文件...${PLAIN}"
+            echo -e "${YELLOW}未确认登录成功，正在从备份完整还原所有 SSH 配置文件...${PLAIN}"
             restore_ssh_configs "$backup_dir"
             reload_or_restart_ssh_service
             trap - INT TERM HUP
             rm -rf "$backup_dir"
             _SSH_ACTIVE_BACKUP_DIR=""
-            echo -e "${GREEN}已取消操作并完全回退。${PLAIN}"
-            sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication) '
+            echo -e "${GREEN}已自动回退还原至原 SSH 配置。${PLAIN}"
             ;;
     esac
 }
@@ -1332,7 +1322,7 @@ _ssh_wl_trap_rollback() {
     echo -e "${GREEN}已自动撤销白名单恢复原状。${PLAIN}"
 }
 
-# 2.3.3 配置 SSH 登录白名单（多行分段注释 + 循环引导录入 + 双保险防失联）
+# 2.3.3 配置SSH白名单（多行分段注释 + 循环引导录入 + 双保险防失联）
 config_ssh_whitelist() {
     require_root || return 1
 
@@ -1344,7 +1334,7 @@ config_ssh_whitelist() {
     local wl_dir="/etc/ssh/sshd_config.d"
     local wl_file="${wl_dir}/99-whitelist.conf"
 
-    echo -e "${CYAN}[2.3.3] 配置 SSH 登录白名单 (${wl_file})${PLAIN}"
+    echo -e "${CYAN}[2.3.3] 配置SSH白名单 (${wl_file})${PLAIN}"
 
     # 校验主配置是否包含 Include /etc/ssh/sshd_config.d/*.conf，缺失则中止以防白名单静默不生效（U03）
     if [[ -f /etc/ssh/sshd_config ]] && ! grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
@@ -1469,7 +1459,7 @@ config_ssh_whitelist() {
                 ;;
             3)
                 local clear_confirm=""
-                read_menu_choice "确认清空并关闭 SSH 登录白名单限制？[y/N]: " clear_confirm || return 0
+                read_menu_choice "确认清空并关闭 SSH白名单限制？[y/N]: " clear_confirm || return 0
                 case "${clear_confirm,,}" in
                     y|yes)
                         local del_bak=""
@@ -1478,7 +1468,7 @@ config_ssh_whitelist() {
                         rm -f "$wl_file"
                         if sshd -t 2>&1 && reload_or_restart_ssh_service; then
                             [[ -n "$del_bak" ]] && rm -f "$del_bak"
-                            echo -e "${GREEN}已成功清空并关闭 SSH 登录白名单限制。${PLAIN}"
+                            echo -e "${GREEN}已成功清空并关闭 SSH白名单限制。${PLAIN}"
                             return 0
                         else
                             [[ -n "$del_bak" && -f "$del_bak" ]] && cp -a "$del_bak" "$wl_file" 2>/dev/null && chmod 644 "$wl_file" 2>/dev/null || true
@@ -1856,7 +1846,7 @@ config_ssh_whitelist() {
             [[ -n "$_SSH_WL_BACKUP_FILE" ]] && rm -f "$_SSH_WL_BACKUP_FILE" 2>/dev/null || true
             _SSH_WL_BACKUP_FILE=""
             _SSH_WL_HAD_PREV=0
-            echo -e "${GREEN}SSH 登录白名单已确认保存并生效 (${wl_file})！${PLAIN}"
+            echo -e "${GREEN}SSH白名单已确认保存并生效 (${wl_file})！${PLAIN}"
             ;;
         *)
             echo -e "${YELLOW}未确认登录成功，正在自动撤销白名单并恢复原状...${PLAIN}"
@@ -1941,9 +1931,7 @@ config_ssh_view_status() {
     echo ""
     echo -e "${CYAN}2. 当前使用的登陆方式：${PLAIN}"
     echo -e "   综合判定: ${auth_summary}"
-    echo -e "   PubkeyAuthentication   = ${GREEN}${pubkey_auth:-未知}${PLAIN}"
-    echo -e "   PasswordAuthentication = ${GREEN}${pass_auth:-未知}${PLAIN}"
-    echo -e "   PermitRootLogin        = ${GREEN}${root_login:-未知}${PLAIN}"
+    print_ssh_auth_params_with_cn "$pubkey_auth" "$pass_auth" "$root_login"
 
     # 3. 当前 SSH 白名单配置
     echo ""
@@ -3688,7 +3676,7 @@ menu_config_ssh() {
         echo -e "${CYAN}========================================${PLAIN}"
         echo "  1. 修改 SSH 端口"
         echo "  2. 修改 SSH 登陆方式（密码/密钥）"
-        echo "  3. 配置 SSH 登录白名单"
+        echo "  3. 配置SSH白名单"
         echo "  4. 查看 SSH配置"
         echo "----------------------------------------"
         echo "  0. 返回配置类菜单"
@@ -3706,7 +3694,7 @@ menu_config_ssh() {
                 pause_and_continue
                 ;;
             3)
-                run_or_preview "2.3.3 配置 SSH 登录白名单" config_ssh_whitelist
+                run_or_preview "2.3.3 配置SSH白名单" config_ssh_whitelist
                 pause_and_continue
                 ;;
             4)

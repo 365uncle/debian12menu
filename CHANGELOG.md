@@ -30,7 +30,7 @@
 | :--- | :--- | :--- | :--- |
 | 2.1 | 修改系统名称（同步更新 `/etc/hosts`） | `config_change_hostname` | ✅ 已完成 |
 | 2.2 | 安装常用依赖 | `config_install_deps` | ✅ 已完成 |
-| 2.3 | SSH相关（二级子菜单：修改 SSH 端口 / 修改 SSH 登陆方式 / 配置 SSH 登录白名单 / 查看 SSH配置） | `menu_config_ssh` | ✅ 已完成 |
+| 2.3 | SSH相关（二级子菜单：修改 SSH 端口 / 修改 SSH 登陆方式 / 配置SSH白名单 / 查看 SSH配置） | `menu_config_ssh` | ✅ 已完成 |
 | 2.4 | 设定定时重启（每日 / 每周 / 每月，默认北京时间） | `config_scheduled_reboot` | ✅ 已完成 |
 | 2.5 | 修改系统时区（CST, +8） | `config_set_timezone` | ✅ 已完成 |
 
@@ -60,6 +60,12 @@
 
 ## 二、完整版本迭代记录
 
+- **v1.6.3** (`2026-12-07`)
+  - 优化【2. 配置类 -> 3. SSH相关】子菜单三项细节：
+    - 第 `3` 项名称及内部提示精简为 `3. 配置SSH白名单`（去掉“登录”二字）。
+    - 重构 `2. 修改 SSH 登陆方式（密码/密钥）`（新增 `apply_ssh_auth_mode_conf` 替代旧 `set_ssh_auth_options`/`set_ssh_root_login`）：统一写入高优先级 `/etc/ssh/sshd_config.d/00-auth-mode.conf`（清除其他 `.conf` 冲突项且保留 `99-whitelist.conf`），拉齐「仅限密钥登录」（`Pubkey=yes` / `Password=no` / `PermitRootLogin=without-password`）与「密码 + 密钥登录」（`yes` / `yes` / `yes`，且原 `PermitRootLogin != yes` 时增加 root 密码登录二次确认）两套标准化参数，消除不同云厂商默认镜像差异，保持公钥检查、`sshd -t` 预检与“新窗口是否可登陆？(y/n)”自动回退机制。
+    - 优化 `4. 查看 SSH配置`（新增 `print_ssh_auth_params_with_cn`）：在 `PubkeyAuthentication`、`PasswordAuthentication`、`PermitRootLogin` 三行后动态附带对齐的通俗中文注释说明（同时兼容 `without-password` 与 `prohibit-password`）。
+    - 同步更新 `LOGIC_TREE.md` 与 `CHANGELOG.md`（保持 `README.md` 首页不变）。
 - **v1.6.2** (`2026-12-07`)
   - 调整 `2.3.3 配置 SSH 登录白名单`（`config_ssh_whitelist`）的添加方式菜单与默认值边界：
     - 菜单调整为 `1. 一键添加WG网段、当前连接SSH地址`、`2. 添加单IP地址`、`3. 添加自定义网段`、`0. 返回 / 结束添加`。

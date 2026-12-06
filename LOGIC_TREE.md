@@ -1,6 +1,6 @@
 # 《脚本菜单层级与交互逻辑关系文档》
 
-> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.6.2"`）
+> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.6.3"`）
 > **快捷指令目标路径**：`SHORTCUT_PATH="/usr/local/bin/debian12"`
 > **远程仓库地址**：`REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"`
 > **文档原则**：100% 忠于源码原文，所有菜单项名称、编号、交互提示词、分支逻辑与核心执行命令均直接提取自当前脚本代码。
@@ -68,7 +68,7 @@
 │   │               │                无效输入：无效输入，请输入 0-4 之间的数字。  |  [输入 0 / EOF]：返回配置类菜单（不额外暂停）
 │   │               │                ├── [输入 1] ──▶ 1. 修改 SSH 端口                    [执行后按回车停留本层]
 │   │               │                ├── [输入 2] ──▶ 2. 修改 SSH 登陆方式（密码/密钥）    [执行后按回车停留本层]
-│   │               │                ├── [输入 3] ──▶ 3. 配置 SSH 登录白名单              [执行后按回车停留本层]
+│   │               │                ├── [输入 3] ──▶ 3. 配置SSH白名单                    [执行后按回车停留本层]
 │   │               │                └── [输入 4] ──▶ 4. 查看 SSH配置                     [执行后按回车停留本层]
 │   │               ├── [输入 4] ──▶ 4. 设定定时重启                     [执行后按回车返回配置类菜单]
 │   │               └── [输入 5] ──▶ 5. 修改系统时区（CST, +8）          [执行后按回车返回配置类菜单]
@@ -192,20 +192,21 @@
 
 #### 节点 `2 -> 3 -> 2`：`2. 修改 SSH 登陆方式（密码/密钥）`（`config_toggle_ssh_auth`）
 - **前置校验与用户交互**：
-  1. 校验 root 权限与 `sshd` 存在，打印当前 `sshd -T` 中的 `permitrootlogin`、`passwordauthentication`、`pubkeyauthentication`、`kbdinteractiveauthentication`。
-  2. 列出子选项：`1. 切换为仅密钥登录（安全模式：先双开测试，确认后再关密码）`、`2. 仅开启密码登录（关闭密钥）`、`3. 同时开启密码 + 密钥登录`、`0. 返回上一级`，提示：`请输入选项 [0-3]: `（`0` 或 EOF 返回；其他值报无效输入）。
-  3. **选 `1` 时**：若当前 `PermitRootLogin == yes`，提示将同步收紧为 `prohibit-password`（原为 `no` 则保持不放松）；并调用 `detect_ssh_authorized_keys` 追踪实际公钥（检查 `AuthenticationMethods` 预警 → 检查 `AuthorizedKeysCommand` / `TrustedUserCAKeys` → 展开 `AuthorizedKeysFile` 全部模板含 `%h`/`%u`/`%%` 与相对路径，特判 `none` → 追踪 `root`、`$SUDO_USER`、`logname`、`who am i` 及 `/etc/passwd` 本地可登录用户）：
-     - 仅命中非核心用户时提示：`确认仍要继续关闭密码登录？输入 y/yes 继续，直接回车取消 [y/N]: `（不区分大小写）。
-     - 未命中任何公钥时列出已查路径并提示：`确认强制继续请输入 y/yes，直接回车取消 [y/N]: `（不区分大小写）。
-  4. **选 `2` 或 `3` 时**：若当前 `PermitRootLogin != yes`，提示：`是否一并将 PermitRootLogin 设为 yes 以允许 root 密码登录？[y/N]: `。
-  5. 备份配置并注册 `trap 'ssh_trap_rollback' INT TERM HUP`。选 `1` 或 `2` 时进入两阶段流程，第二阶段提示：`新登录方式测试是否成功？[y/N]: `（遇 EOF 默认按 `N` 回滚）。
+  1. 校验 root 权限与 `sshd` 存在，通过 `print_ssh_auth_params_with_cn` 带中文注释打印当前 `sshd -T` 生效的三项核心参数。
+  2. 列出标准化目标模式（统一写入 `/etc/ssh/sshd_config.d/00-auth-mode.conf`）：
+     - `1. 仅限密钥登录（Pubkey=yes / Password=no / PermitRootLogin=without-password）`
+     - `2. 密码 + 密钥登录（Pubkey=yes / Password=yes / PermitRootLogin=yes）`
+     - `0. 返回上一级`
+     提示：`请输入选项 [0-2]: `。
+  3. **选 `1` 时**：无论当前 `PermitRootLogin` 原值为何，一律统一写入 `without-password`（若原为 `no` 则仅输出不阻塞的告知性提示）；优先检查 `/root/.ssh/authorized_keys` 存在且非空，若为空则调用 `detect_ssh_authorized_keys` 深度追踪 `sshd -T` 生效公钥来源并确认。
+  4. **选 `2` 时**：若当前 `PermitRootLogin` 不为 `yes`，先弹出二次确认：`将同时允许 root 使用密码登录 (PermitRootLogin=yes)，是否继续？[y/N]: `。
+  5. 备份 `/etc/ssh/sshd_config` 与 `/etc/ssh/sshd_config.d` 并注册 `trap 'ssh_trap_rollback' INT TERM HUP`。写入重载后打印：`请保持当前窗口不要关闭，立即新开终端窗口测试 SSH 登录连通性！` 并询问：`新窗口是否可登陆？(y/n): `（遇 EOF 或非 `y`/`Y` 自动回退）。
 - **核心执行动作/命令原文**：
-  - 选 `3`（单阶段）：`set_ssh_auth_options "yes" "yes"`（及可选 `set_ssh_root_login "yes"`）→ `sshd -t` → `reload_or_restart_ssh_service`。
-  - 选 `1` / `2` 第一阶段：`set_ssh_auth_options "yes" "yes"`（若确认允许 root 密码登录则同步 `set_ssh_root_login "yes"`）→ `sshd -t` → `reload_or_restart_ssh_service`。
-  - 选 `1` / `2` 第二阶段（`y|Y`）：按目标值执行 `set_ssh_auth_options`（及按需 `set_ssh_root_login`）→ `sshd -t` → `reload_or_restart_ssh_service`；非 `y|Y` 或失败/中断则完整还原配置并重载。
-- **执行结果反馈**：第一阶段成功打印双开测试醒目提示；完成时打印 `设置成功！当前最终生效状态：` 或 `SSH 登录认证方式修改完成！当前最终生效状态：` 及 `sshd -T` 三项状态；取消时打印 `已取消操作并完全回退。` 及状态；结束后 `按回车键继续...` 停留返回 `2.3 SSH相关 菜单`。
+  - 调用 `apply_ssh_auth_mode_conf` 清理主配置及其他 `.conf` 中的冲突覆盖项（严格保留 `99-whitelist.conf`，若主配置缺 `Include` 则自动补齐），写入高优先级 `/etc/ssh/sshd_config.d/00-auth-mode.conf`（含 `PubkeyAuthentication`、`PasswordAuthentication`、`PermitRootLogin`、`KbdInteractiveAuthentication`）。
+  - 执行 `sshd -t` → `reload_or_restart_ssh_service`（任一失败或用户未确认 `y`/`Y` 或信号中断均执行 `restore_ssh_configs` + `reload_or_restart_ssh_service` 自动回退）。
+- **执行结果反馈**：确认 `y`/`Y` 打印 `SSH 登录认证方式已确认保存并生效` 及带中文注释的最新生效状态；取消或失败打印 `已自动回退还原至原 SSH 配置。`；结束后 `按回车键继续...` 停留返回 `2.3 SSH相关 菜单`。
 
-#### 节点 `2 -> 3 -> 3`：`3. 配置 SSH 登录白名单`（`config_ssh_whitelist`）
+#### 节点 `2 -> 3 -> 3`：`3. 配置SSH白名单`（`config_ssh_whitelist`）
 - **前置校验与用户交互**：
   1. 校验 root 权限、`command -v sshd` 及 `/etc/ssh/sshd_config` 是否包含 `Include /etc/ssh/sshd_config.d/*.conf`（缺失则报错中止，防止白名单静默不生效）。
   2. 自动提取并展示当前连接来源 IP（`$SSH_CONNECTION` 第一列）与本机 `wg0` 接口 `/24` 参考网段；扫描 `/etc/ssh/` 下其他配置文件中已有的 `AllowUsers`/`DenyUsers`/`Match` 规则并提醒。
@@ -232,7 +233,7 @@
 - **核心执行动作/命令原文**：
   - 通过 `sshd -T` 提取实时生效的 `port`、`listenaddress`、`pubkeyauthentication`、`passwordauthentication`、`kbdinteractiveauthentication`、`permitrootlogin`。
   - 检查 `/etc/ssh/sshd_config.d/99-whitelist.conf` 及 `/etc/ssh/` 下其他 `.conf` 文件的 `AllowUsers` / `DenyUsers` 规则。
-- **执行结果反馈**：分 3 块展示监听端口与地址、综合判定的登陆方式（仅密钥 / 仅密码 / 混合登录 + 实际参数值）、以及子配置 `Include` 启用状态与白名单完整内容（无配置时提示 `未配置 SSH IP 白名单（当前允许所有来源 IP 访问）`）；结束后 `按回车键继续...` 停留返回 `2.3 SSH相关 菜单`。
+- **执行结果反馈**：分 3 块展示监听端口与地址、综合判定的登陆方式（仅密钥 / 仅密码 / 混合登录 + 通过 `print_ssh_auth_params_with_cn` 输出带通俗中文注释的三项参数）、以及子配置 `Include` 启用状态与白名单完整内容（无配置时提示 `未配置 SSH IP 白名单（当前允许所有来源 IP 访问）`）；结束后 `按回车键继续...` 停留返回 `2.3 SSH相关 菜单`。
 
 #### 节点 `2 -> 4`：`4. 设定定时重启`（`config_scheduled_reboot`）
 - **前置校验与用户交互**：
