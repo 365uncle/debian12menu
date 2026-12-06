@@ -1,6 +1,6 @@
 # 《脚本菜单层级与交互逻辑关系文档》
 
-> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.4.1"`）
+> **基准源码**：[debian12menu.sh](./debian12menu.sh)（`SCRIPT_VERSION="1.5.0"`）
 > **快捷指令目标路径**：`SHORTCUT_PATH="/usr/local/bin/debian12"`
 > **远程仓库地址**：`REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"`
 > **文档原则**：100% 忠于源码原文，所有菜单项名称、编号、交互提示词、分支逻辑与核心执行命令均直接提取自当前脚本代码。
@@ -59,14 +59,18 @@
 │   │               └── [输入 5] ──▶ 5. 指定区域测速（默认北京）       [执行后按回车返回检测类菜单]
 │   │
 │   ├── [输入 2] ──▶ 一级子菜单：2. 配置类 菜单 (menu_config)
-│   │               提示词：请输入选项 [0-6]: 
-│   │               无效输入：无效输入，请输入 0-6 之间的数字。  |  [输入 0 / EOF]：返回主菜单
+│   │               提示词：请输入选项 [0-5]: 
+│   │               无效输入：无效输入，请输入 0-5 之间的数字。  |  [输入 0 / EOF]：返回主菜单
 │   │               ├── [输入 1] ──▶ 1. 修改系统名称                     [执行后按回车返回配置类菜单]
 │   │               ├── [输入 2] ──▶ 2. 安装常用依赖                     [执行后按回车返回配置类菜单]
-│   │               ├── [输入 3] ──▶ 3. 修改 SSH 端口                    [执行后按回车返回配置类菜单]
-│   │               ├── [输入 4] ──▶ 4. 修改 SSH 登陆方式（密码/密钥）    [执行后按回车返回配置类菜单]
-│   │               ├── [输入 5] ──▶ 5. 设定定时重启                     [执行后按回车返回配置类菜单]
-│   │               └── [输入 6] ──▶ 6. 修改系统时区（CST, +8）          [执行后按回车返回配置类菜单]
+│   │               ├── [输入 3] ──▶ 二级子菜单：2.3 SSH相关 菜单 (menu_config_ssh)
+│   │               │                提示词：请输入选项 [0-3]: 
+│   │               │                无效输入：无效输入，请输入 0-3 之间的数字。  |  [输入 0 / EOF]：返回配置类菜单（不额外暂停）
+│   │               │                ├── [输入 1] ──▶ 1. 修改 SSH 端口                    [执行后按回车停留本层]
+│   │               │                ├── [输入 2] ──▶ 2. 修改 SSH 登陆方式（密码/密钥）    [执行后按回车停留本层]
+│   │               │                └── [输入 3] ──▶ 3. 配置 SSH 登录白名单              [执行后按回车停留本层]
+│   │               ├── [输入 4] ──▶ 4. 设定定时重启                     [执行后按回车返回配置类菜单]
+│   │               └── [输入 5] ──▶ 5. 修改系统时区（CST, +8）          [执行后按回车返回配置类菜单]
 │   │
 │   ├── [输入 3] ──▶ 一级子菜单：3. 系统类 菜单 (menu_system)
 │   │               提示词：请输入选项 [0-2]: 
@@ -161,7 +165,7 @@
     `DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing_pkgs[@]}"`
 - **执行结果反馈**：检查阶段逐包打印 `[跳过] <pkg> 已安装，跳过` 或 `[缺失] <pkg> 未安装，加入待安装列表`；全部已装时打印 `所有常用依赖均已安装，跳过安装。`；安装后逐包复检并打印 `[OK] <pkg> 已安装`（`curl`/`wget`/`bash` 附带路径）、`[异常]` 或 `[失败]`；`apt-get` 失败时打印对应红色报错；结束后 `按回车键继续...` 返回 `2. 配置类 菜单`。
 
-#### 节点 `2 -> 3`：`3. 修改 SSH 端口`（`config_change_ssh_port`）
+#### 节点 `2 -> 3 -> 1`：`1. 修改 SSH 端口`（`config_change_ssh_port`）
 - **前置校验与用户交互**：
   1. 校验 root 权限、`command -v sshd` 及 `sshd -T 2>/dev/null | grep -i '^port ' | awk '{print $2}'` 读取当前生效端口。
   2. 提示：`请输入新的 SSH 端口号 [1-65535]（直接回车取消）: `（直接回车取消；校验 `^[1-9][0-9]*$` 且 `1..65535` 且不得与现有端口相同）。
@@ -172,9 +176,9 @@
   - 第一阶段：清理主配置与 `.d/*.conf` 中旧 `Port` 并在全局区写入新旧全部 `Port` → `sshd -t` → `reload_or_restart_ssh_service`（优先 `systemctl reload ssh` / `sshd`，失败回退 `restart`）。
   - 第二阶段（输入 `y|Y`）：仅保留 `Port <new_port>` → `sshd -t` → `reload_or_restart_ssh_service` → 解除 `trap` 并清理备份目录。
   - 第二阶段（非 `y|Y` 或任一阶段校验/重载失败或中断信号）：`restore_ssh_configs "$backup_dir"` → `reload_or_restart_ssh_service` → 清理备份目录。
-- **执行结果反馈**：第一阶段成功打印黄色醒目提示，要求不要关闭当前窗口并用新端口新开终端测试；收口成功打印 `SSH 端口修改完成！当前最终生效端口：` 及 `sshd -T | grep -i '^port '`；取消则打印 `已取消操作并回退至原端口。` 及原端口；结束后 `按回车键继续...` 返回 `2. 配置类 菜单`。
+- **执行结果反馈**：第一阶段成功打印黄色醒目提示，要求不要关闭当前窗口并用新端口新开终端测试；收口成功打印 `SSH 端口修改完成！当前最终生效端口：` 及 `sshd -T | grep -i '^port '`；取消则打印 `已取消操作并回退至原端口。` 及原端口；结束后 `按回车键继续...` 停留返回 `2.3 SSH相关 菜单`。
 
-#### 节点 `2 -> 4`：`4. 修改 SSH 登陆方式（密码/密钥）`（`config_toggle_ssh_auth`）
+#### 节点 `2 -> 3 -> 2`：`2. 修改 SSH 登陆方式（密码/密钥）`（`config_toggle_ssh_auth`）
 - **前置校验与用户交互**：
   1. 校验 root 权限与 `sshd` 存在，打印当前 `sshd -T` 中的 `permitrootlogin`、`passwordauthentication`、`pubkeyauthentication`、`kbdinteractiveauthentication`。
   2. 列出子选项：`1. 切换为仅密钥登录（安全模式：先双开测试，确认后再关密码）`、`2. 仅开启密码登录（关闭密钥）`、`3. 同时开启密码 + 密钥登录`、`0. 返回上一级`，提示：`请输入选项 [0-3]: `（`0` 或 EOF 返回；其他值报无效输入）。
@@ -187,9 +191,28 @@
   - 选 `3`（单阶段）：`set_ssh_auth_options "yes" "yes"`（及可选 `set_ssh_root_login "yes"`）→ `sshd -t` → `reload_or_restart_ssh_service`。
   - 选 `1` / `2` 第一阶段：`set_ssh_auth_options "yes" "yes"`（若确认允许 root 密码登录则同步 `set_ssh_root_login "yes"`）→ `sshd -t` → `reload_or_restart_ssh_service`。
   - 选 `1` / `2` 第二阶段（`y|Y`）：按目标值执行 `set_ssh_auth_options`（及按需 `set_ssh_root_login`）→ `sshd -t` → `reload_or_restart_ssh_service`；非 `y|Y` 或失败/中断则完整还原配置并重载。
-- **执行结果反馈**：第一阶段成功打印双开测试醒目提示；完成时打印 `设置成功！当前最终生效状态：` 或 `SSH 登录认证方式修改完成！当前最终生效状态：` 及 `sshd -T` 三项状态；取消时打印 `已取消操作并完全回退。` 及状态；结束后 `按回车键继续...` 返回 `2. 配置类 菜单`。
+- **执行结果反馈**：第一阶段成功打印双开测试醒目提示；完成时打印 `设置成功！当前最终生效状态：` 或 `SSH 登录认证方式修改完成！当前最终生效状态：` 及 `sshd -T` 三项状态；取消时打印 `已取消操作并完全回退。` 及状态；结束后 `按回车键继续...` 停留返回 `2.3 SSH相关 菜单`。
 
-#### 节点 `2 -> 5`：`5. 设定定时重启`（`config_scheduled_reboot`）
+#### 节点 `2 -> 3 -> 3`：`3. 配置 SSH 登录白名单`（`config_ssh_whitelist`）
+- **前置校验与用户交互**：
+  1. 校验 root 权限、`command -v sshd` 及 `/etc/ssh/sshd_config` 是否包含 `Include /etc/ssh/sshd_config.d/*.conf`（缺失则报错中止，防止白名单静默不生效）。
+  2. 自动提取并展示当前连接来源 IP（`$SSH_CONNECTION` 第一列）与本机 `wg0` 接口 `/24` 参考网段；扫描 `/etc/ssh/` 下其他配置文件中已有的 `AllowUsers`/`DenyUsers`/`Match` 规则并提醒。
+  3. 若 `/etc/ssh/sshd_config.d/99-whitelist.conf` 已存在，打印当前生效内容并提供：`1. 重新配置白名单`、`2. 追加白名单条目`（自动加载已有分类与规则合并去重）、`3. 清空/关闭白名单限制`、`0. 返回`，提示：`请输入选项 [0-3]: `。
+  4. **循环录入白名单条目**：
+     - 分类备注选择：`1. 内网组网段`、`2. 外部跳板/救命单 IP`、`3. 自定义备注`、`0. 结束 / 取消录入`，提示：`请输入分类选项 [0-3]: `。
+     - 允许的登录用户名：`请输入允许的登录用户名（默认 root，回车默认，支持 *）: `（校验 `^[A-Za-z0-9._*-]+$`）。
+     - 允许的来源 IP 或 CIDR 网段：按分类智能提供 `wg0` `/24` 网段或当前连接 IP 为回车参考值，调用 `is_valid_ssh_wl_target` 校验单个 IPv4/IPv6 或 CIDR，并自动跳过重复条目。
+     - 循环确认：`是否继续添加下一条白名单规则？(y/n，输入 n 结束添加并进入下一步): `（`y`/回车继续，`n` 结束录入）。
+  5. 汇总展示即将生成的 `/etc/ssh/sshd_config.d/99-whitelist.conf` 多行分段注释预览，若当前来源 IP 未显式出现在单 IP 条目中则额外预警。
+  6. 备份原白名单并注册 `INT TERM HUP` 信号回滚钩子 `_ssh_wl_trap_rollback`，生效后提示 `请保持当前窗口不要关闭，立即新开终端窗口分别测试白名单内 IP 的登录连通性！` 并询问：`新窗口是否可登陆？(y/n): `。
+- **核心执行动作/命令原文**：
+  - 写入独立子配置文件：`install -m 644 "$tmp_wl" /etc/ssh/sshd_config.d/99-whitelist.conf`（首行注释后以 `Match all` 强制回到全局上下文，不修改主配置文件）。
+  - 语法预检：`sshd -t`（失败则立即回滚/删除 `99-whitelist.conf`，绝不重载服务）。
+  - 平滑重载：`reload_or_restart_ssh_service`（优先 `systemctl reload ssh`，保持当前会话不断开）。
+  - 若 `新窗口是否可登陆？(y/n): ` 输入非 `y`/`Y`（含 `n`、直接回车、EOF 或中断信号）：立即删除/还原 `99-whitelist.conf` 并重新执行 `reload_or_restart_ssh_service`。
+- **执行结果反馈**：确认 `y`/`Y` 打印 `SSH 登录白名单已确认保存并生效 (/etc/ssh/sshd_config.d/99-whitelist.conf)！`；未确认或中断则打印 `已自动撤销白名单恢复原状。`；结束后统一 `按回车键继续...` 停留返回 `2.3 SSH相关 菜单`。
+
+#### 节点 `2 -> 4`：`4. 设定定时重启`（`config_scheduled_reboot`）
 - **前置校验与用户交互**：
   1. 校验 root 权限与 `/etc/crontab` 文件是否存在。
   2. 显示内部操作菜单：`1. 设置定时重启（每日 / 每周 / 每月）`、`2. 查看当前定时重启任务`、`3. 清除定时重启任务`、`0. 返回上一级`，提示：`请输入选项 [0-3]: `。
@@ -205,7 +228,7 @@
   - 选 `3`：`grep -vF "# debian12menu-auto-reboot" /etc/crontab` 过滤写回 `/etc/crontab`。
 - **执行结果反馈**：设置成功打印 `已设置 <周期> <HH:MM>（<时区说明>）自动重启（旧标记任务已自动清理）。` 及完整 `写入规则：...`；查看/清除分别打印任务行、未设置提示或清除成功提示；结束后 `按回车键继续...` 返回 `2. 配置类 菜单`。
 
-#### 节点 `2 -> 6`：`6. 修改系统时区（CST, +8）`（`config_set_timezone`）
+#### 节点 `2 -> 5`：`5. 修改系统时区（CST, +8）`（`config_set_timezone`）
 - **前置校验与用户交互**：校验 root 权限；无交互输入。优先调用 `get_current_timezone` 读取 `/etc/localtime` 实际指向（无软链时回退 `timedatectl show -p Timezone --value` 仅作展示）；若 `/etc/localtime` 已指向 `Asia/Shanghai` 且 `/etc/timezone` 无冲突，直接提示跳过返回 `0`。
 - **核心执行动作/命令原文**：
   - 若 `/usr/share/zoneinfo/Asia/Shanghai` 缺失：`apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y tzdata`（并再次断言文件存在）。

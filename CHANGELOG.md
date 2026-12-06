@@ -30,10 +30,9 @@
 | :--- | :--- | :--- | :--- |
 | 2.1 | 修改系统名称（同步更新 `/etc/hosts`） | `config_change_hostname` | ✅ 已完成 |
 | 2.2 | 安装常用依赖 | `config_install_deps` | ✅ 已完成 |
-| 2.3 | 修改 SSH 端口（两阶段双保险防锁死） | `config_change_ssh_port` | ✅ 已完成 |
-| 2.4 | 修改 SSH 登陆方式（密码/密钥）（两阶段双保险防锁死） | `config_toggle_ssh_auth` | ✅ 已完成 |
-| 2.5 | 设定定时重启（每日 / 每周 / 每月，默认北京时间） | `config_scheduled_reboot` | ✅ 已完成 |
-| 2.6 | 修改系统时区（CST, +8） | `config_set_timezone` | ✅ 已完成 |
+| 2.3 | SSH相关（二级子菜单：修改 SSH 端口 / 修改 SSH 登陆方式 / 配置 SSH 登录白名单） | `menu_config_ssh` | ✅ 已完成 |
+| 2.4 | 设定定时重启（每日 / 每周 / 每月，默认北京时间） | `config_scheduled_reboot` | ✅ 已完成 |
+| 2.5 | 修改系统时区（CST, +8） | `config_set_timezone` | ✅ 已完成 |
 
 ### 3. 系统类 (`menu_system`)
 | 编号 | 功能名称 | 函数名 | 状态 |
@@ -56,6 +55,17 @@
 
 ## 二、完整版本迭代记录
 
+- **v1.5.0** (`2026-12-06`)
+  - 重构【2. 配置类】菜单层级：收拢为 5 项（`1. 修改系统名称`、`2. 安装常用依赖`、`3. SSH相关`、`4. 设定定时重启`、`5. 修改系统时区（CST, +8）`），新增独立循环二级子菜单 `2.3 SSH相关`（`menu_config_ssh`），包含：
+    - `1. 修改 SSH 端口`（`config_change_ssh_port`）
+    - `2. 修改 SSH 登陆方式（密码/密钥）`（`config_toggle_ssh_auth`）
+    - `3. 配置 SSH 登录白名单`（`config_ssh_whitelist`，新增）
+    - 严格保持在 `SSH相关` 子菜单内循环停留，仅输入 `0` 时返回 `2. 配置类` 菜单。
+  - 新增 `config_ssh_whitelist`、`is_valid_ssh_wl_target` 与 `_ssh_wl_trap_rollback`：
+    - 统一写入 `/etc/ssh/sshd_config.d/99-whitelist.conf`（不改动主配置），采用多行分段中文注释格式（`# 1. 内网组网段`、`# 2. 外部跳板/救命单 IP` 或自定义备注），不生成空分类块。
+    - 前置展示当前连接来源 IP（`$SSH_CONNECTION`）、本机 `wg0` `/24` 网段参考及 `/etc/ssh/` 下潜在 `AllowUsers`/`DenyUsers` 冲突提醒；支持重新配置、追加条目、清空关闭。
+    - 循环引导式录入并支持预览完整配置；采用 `sshd -t` 语法预检 → `systemctl reload ssh` 平滑重载 → 新窗口登录确认（非 `y`/`Y` 或信号中断均自动撤销恢复原状）双保险防失联机制。
+  - 同步更新 `LOGIC_TREE.md` 与 `CHANGELOG.md`（保持 `README.md` 首页不变）。
 - **v1.4.1** (`2026-12-01`)
   - 加固 `2.1 修改系统名称`（`config_change_hostname`，落地第十五轮复核 T01~T05）：
     - 重写 `/etc/hosts` 前自动备份 `/etc/hosts.bak.<时间戳>`，并对 `awk` 生成结果增加返回码与非空双守卫，失败即放弃覆盖；存在多条 `127.0.1.1` 行时自动去重，避免旧映射残留。

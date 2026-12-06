@@ -6,13 +6,16 @@
 # ==============================================================================
 
 # ---------- 全局常量与配置 ----------
-SCRIPT_VERSION="1.4.1"
+SCRIPT_VERSION="1.5.0"
 SHORTCUT_PATH="/usr/local/bin/debian12"
 REPO_RAW_URL="https://raw.githubusercontent.com/365uncle/debian12menu/main/debian12menu.sh"
 REBOOT_CRON_TAG="# debian12menu-auto-reboot"
 PREVIEW_MODE=0
 _SSH_ACTIVE_BACKUP_DIR=""
 _SSH_ABORT=0
+_SSH_WL_BACKUP_FILE=""
+_SSH_WL_HAD_PREV=0
+_SSH_WL_ABORT=0
 
 # ---------- 终端颜色定义 ----------
 RED='\033[0;31m'
@@ -849,7 +852,9 @@ config_change_hostname() {
         printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$host_entry" > /etc/hosts
     else
         local hosts_bak="/etc/hosts.bak.$(date +%Y%m%d%H%M%S)"
-        cp -a /etc/hosts "$hosts_bak" 2>/dev/null || true
+        if cp -a /etc/hosts "$hosts_bak" 2>/dev/null; then
+            _wg_prune_backups /etc/hosts 5
+        fi
 
         local tmp_hosts=""
         tmp_hosts="$(mktemp /tmp/debian12menu_hosts.XXXXXX 2>/dev/null)" || {
@@ -960,7 +965,7 @@ config_install_deps() {
     done
 }
 
-# 2.3 修改 SSH 端口（两阶段双保险防锁死）
+# 2.3.1 修改 SSH 端口（两阶段双保险防锁死）
 config_change_ssh_port() {
     require_root || return 1
 
@@ -980,7 +985,7 @@ config_change_ssh_port() {
         return 1
     fi
 
-    echo -e "${CYAN}[2.3] 当前实际生效的 SSH 端口：${GREEN}${old_ports[*]}${PLAIN}"
+    echo -e "${CYAN}[2.3.1] 当前实际生效的 SSH 端口：${GREEN}${old_ports[*]}${PLAIN}"
     local new_port=""
     read_menu_choice "请输入新的 SSH 端口号 [1-65535]（直接回车取消）: " new_port || return 0
     if [[ -z "$new_port" ]]; then
@@ -1101,7 +1106,7 @@ config_change_ssh_port() {
     esac
 }
 
-# 2.4 修改 SSH 登陆方式（密码/密钥）（两阶段双保险防锁死）
+# 2.3.2 修改 SSH 登陆方式（密码/密钥）（两阶段双保险防锁死）
 config_toggle_ssh_auth() {
     require_root || return 1
 
@@ -1110,7 +1115,7 @@ config_toggle_ssh_auth() {
         return 1
     fi
 
-    echo -e "${CYAN}[2.4] 当前实际生效的 SSH 登录认证状态：${PLAIN}"
+    echo -e "${CYAN}[2.3.2] 当前实际生效的 SSH 登录认证状态：${PLAIN}"
     sshd -T 2>/dev/null | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication|kbdinteractiveauthentication) '
     echo ""
     echo "请选择目标登录模式："
@@ -1284,7 +1289,437 @@ config_toggle_ssh_auth() {
     esac
 }
 
-# 2.5 设定定时重启
+# 校验 SSH 白名单来源地址（支持单个 IPv4、IPv4 CIDR、单个 IPv6、IPv6 CIDR）
+is_valid_ssh_wl_target() {
+    local target="$1"
+    [[ -n "$target" ]] || return 1
+    [[ "$target" =~ [[:space:]] ]] && return 1
+
+    if is_valid_ipv4 "$target" || is_valid_ipv4_cidr "$target"; then
+        return 0
+    fi
+    # 单个 IPv6 或 IPv6/CIDR
+    if [[ "$target" == *:* ]]; then
+        if [[ "$target" == */* ]]; then
+            local ip="${target%/*}"
+            local prefix="${target#*/}"
+            if [[ "$ip" =~ ^[0-9a-fA-F:]+$ && "$prefix" =~ ^[0-9]+$ ]] && (( prefix >= 0 && prefix <= 128 )); then
+                return 0
+            fi
+        elif [[ "$target" =~ ^[0-9a-fA-F:]+$ ]]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# SSH 白名单信号中断自动回滚处理函数（仅操作 99-whitelist.conf，不触碰主配置）
+_ssh_wl_trap_rollback() {
+    _SSH_WL_ABORT=1
+    trap - INT TERM HUP
+    local wl_file="/etc/ssh/sshd_config.d/99-whitelist.conf"
+    echo ""
+    echo -e "${RED}检测到操作中断，正在自动撤销 SSH 白名单修改并恢复原状...${PLAIN}"
+    if [[ "$_SSH_WL_HAD_PREV" -eq 1 && -n "$_SSH_WL_BACKUP_FILE" && -f "$_SSH_WL_BACKUP_FILE" ]]; then
+        cp -a "$_SSH_WL_BACKUP_FILE" "$wl_file" 2>/dev/null && chmod 644 "$wl_file" 2>/dev/null || true
+    else
+        rm -f "$wl_file" 2>/dev/null || true
+    fi
+    reload_or_restart_ssh_service >/dev/null 2>&1 || true
+    [[ -n "$_SSH_WL_BACKUP_FILE" ]] && rm -f "$_SSH_WL_BACKUP_FILE" 2>/dev/null || true
+    _SSH_WL_BACKUP_FILE=""
+    _SSH_WL_HAD_PREV=0
+    echo -e "${GREEN}已自动撤销白名单恢复原状。${PLAIN}"
+}
+
+# 2.3.3 配置 SSH 登录白名单（多行分段注释 + 循环引导录入 + 双保险防失联）
+config_ssh_whitelist() {
+    require_root || return 1
+
+    if ! command -v sshd >/dev/null 2>&1; then
+        echo -e "${RED}错误：未检测到 sshd 命令。${PLAIN}"
+        return 1
+    fi
+
+    local wl_dir="/etc/ssh/sshd_config.d"
+    local wl_file="${wl_dir}/99-whitelist.conf"
+
+    echo -e "${CYAN}[2.3.3] 配置 SSH 登录白名单 (${wl_file})${PLAIN}"
+
+    # 校验主配置是否包含 Include /etc/ssh/sshd_config.d/*.conf，缺失则中止以防白名单静默不生效（U03）
+    if [[ -f /etc/ssh/sshd_config ]] && ! grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
+        echo -e "${RED}错误：未在 /etc/ssh/sshd_config 中检测到 Include /etc/ssh/sshd_config.d/*.conf，子配置文件 ${wl_file} 将不会生效！${PLAIN}"
+        echo -e "${YELLOW}请先在 /etc/ssh/sshd_config 顶部添加 Include /etc/ssh/sshd_config.d/*.conf 后再重新运行本功能。${PLAIN}"
+        return 1
+    fi
+
+    # 1. 提取当前真实连接来源 IP（来自 $SSH_CONNECTION 第一列）
+    local current_ip=""
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        current_ip="${SSH_CONNECTION%% *}"
+        echo -e "${CYAN}当前 SSH 连接来源 IP: ${GREEN}${current_ip}${PLAIN}"
+    fi
+
+    # 2. 提取本机 wg0 接口的 /24 参考网段（优先从 wg0.conf 读取，回退 ip addr）
+    local wg_subnet="" wg_raw_addr=""
+    if [[ -f /etc/wireguard/wg0.conf ]]; then
+        wg_raw_addr="$(awk -F'=' '/^[[:space:]]*Address[[:space:]]*=/{gsub(/[[:space:]]/, "", $2); split($2, a, ","); print a[1]; exit}' /etc/wireguard/wg0.conf 2>/dev/null || true)"
+    fi
+    if [[ -z "$wg_raw_addr" ]] && command -v ip >/dev/null 2>&1; then
+        wg_raw_addr="$(ip -4 -o addr show dev wg0 2>/dev/null | awk '{print $4; exit}' || true)"
+    fi
+    if is_valid_ipv4_cidr "$wg_raw_addr"; then
+        local wg_ip="${wg_raw_addr%%/*}"
+        wg_subnet="${wg_ip%.*}.0/24"
+        echo -e "${CYAN}检测到本机 WireGuard (wg0) 网段参考: ${GREEN}${wg_subnet}${PLAIN}"
+    fi
+
+    # 3. 扫描 /etc/ssh/ 下其他配置文件是否存在冲突的 AllowUsers / DenyUsers 或 Match 块（U02）
+    local conflict_lines="" f=""
+    for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+        [[ -f "$f" ]] || continue
+        [[ "$f" == "$wl_file" ]] && continue
+        local hits=""
+        hits="$(grep -niE '^[[:space:]]*(AllowUsers|DenyUsers|Match)[[:space:]]+' "$f" 2>/dev/null || true)"
+        if [[ -n "$hits" ]]; then
+            while IFS= read -r line; do
+                [[ -n "$line" ]] && conflict_lines+="  ${f}:${line}"$'\n'
+            done <<< "$hits"
+        fi
+    done
+    if [[ -n "$conflict_lines" ]]; then
+        echo -e "${YELLOW}提醒：检测到其他 SSH 配置文件中已存在 AllowUsers / DenyUsers / Match 规则（白名单将以 Match all 强制回到全局上下文，但仍建议留意叠加或优先级影响）：${PLAIN}"
+        printf '%s' "$conflict_lines"
+    fi
+
+    # 4. 检测现有 99-whitelist.conf 状态并选择操作模式
+    local -a cat_order=() rule_cats=() rule_entries=()
+    local action_mode="new"
+    if [[ -f "$wl_file" ]]; then
+        echo ""
+        echo -e "${CYAN}检测到已存在白名单配置 (${wl_file})，当前内容如下：${PLAIN}"
+        echo "----------------------------------------"
+        cat "$wl_file"
+        echo "----------------------------------------"
+        echo "  1. 重新配置白名单"
+        echo "  2. 追加白名单条目"
+        echo "  3. 清空/关闭白名单限制"
+        echo "  0. 返回"
+        local wl_act=""
+        read_menu_choice "请输入选项 [0-3]: " wl_act || return 0
+        case "$wl_act" in
+            1)
+                action_mode="new"
+                ;;
+            2)
+                action_mode="append"
+                # 解析现有白名单中的分类与 AllowUsers 条目，便于归并追加与防重
+                local parsed_cat="默认白名单" line="" c_name="" entry=""
+                while IFS= read -r line; do
+                    line="${line%$'\r'}"
+                    if [[ "$line" =~ ^#[[:space:]]*[0-9]+\.[[:space:]]*(.+)$ ]]; then
+                        parsed_cat="${BASH_REMATCH[1]}"
+                    elif [[ "$line" =~ ^[[:space:]]*AllowUsers[[:space:]]+(.+)$ ]]; then
+                        local raw_entries="${BASH_REMATCH[1]}"
+                        for entry in $raw_entries; do
+                            local cat_exists=0 c=""
+                            for c in "${cat_order[@]}"; do
+                                [[ "$c" == "$parsed_cat" ]] && cat_exists=1
+                            done
+                            [[ $cat_exists -eq 0 ]] && cat_order+=("$parsed_cat")
+                            rule_cats+=("$parsed_cat")
+                            rule_entries+=("$entry")
+                        done
+                    fi
+                done < "$wl_file"
+                ;;
+            3)
+                local clear_confirm=""
+                read_menu_choice "确认清空并关闭 SSH 登录白名单限制？[y/N]: " clear_confirm || return 0
+                case "${clear_confirm,,}" in
+                    y|yes)
+                        local del_bak=""
+                        del_bak="$(mktemp /tmp/debian12menu_sshwl_del.XXXXXX 2>/dev/null)" || del_bak=""
+                        [[ -n "$del_bak" ]] && cp -a "$wl_file" "$del_bak" 2>/dev/null || true
+                        rm -f "$wl_file"
+                        if sshd -t 2>&1 && reload_or_restart_ssh_service; then
+                            [[ -n "$del_bak" ]] && rm -f "$del_bak"
+                            echo -e "${GREEN}已成功清空并关闭 SSH 登录白名单限制。${PLAIN}"
+                            return 0
+                        else
+                            [[ -n "$del_bak" && -f "$del_bak" ]] && cp -a "$del_bak" "$wl_file" 2>/dev/null && chmod 644 "$wl_file" 2>/dev/null || true
+                            [[ -n "$del_bak" ]] && rm -f "$del_bak"
+                            echo -e "${RED}校验或重载 SSH 失败，已还原原白名单配置。${PLAIN}"
+                            return 1
+                        fi
+                        ;;
+                    *)
+                        echo -e "${YELLOW}已取消清空操作。${PLAIN}"
+                        return 0
+                        ;;
+                esac
+                ;;
+            0)
+                echo -e "${YELLOW}已返回 SSH相关 菜单。${PLAIN}"
+                return 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，操作已取消。${PLAIN}"
+                return 1
+                ;;
+        esac
+    fi
+
+    # 5. 循环引导式添加白名单条目
+    local added_any=0
+    while true; do
+        echo ""
+        echo -e "${CYAN}请选择该白名单条目的分类备注：${PLAIN}"
+        echo "  1. 内网组网段"
+        echo "  2. 外部跳板/救命单 IP"
+        echo "  3. 自定义备注"
+        echo "  0. 结束 / 取消录入"
+        local cat_choice="" cur_cat=""
+        read_menu_choice "请输入分类选项 [0-3]: " cat_choice || return 0
+        case "$cat_choice" in
+            1)
+                cur_cat="内网组网段"
+                ;;
+            2)
+                cur_cat="外部跳板/救命单 IP"
+                ;;
+            3)
+                while true; do
+                    read_menu_choice "请输入自定义分类备注（如 公司固定IP）: " cur_cat || return 0
+                    cur_cat="${cur_cat//[$'\t\r\n']/ }"
+                    [[ -n "$cur_cat" ]] && break
+                    echo -e "${RED}分类备注不能为空，请重新输入。${PLAIN}"
+                done
+                ;;
+            0)
+                if (( ${#rule_entries[@]} == 0 )) || [[ "$action_mode" == "append" && $added_any -eq 0 ]]; then
+                    echo -e "${YELLOW}未添加任何规则，已取消配置。${PLAIN}"
+                    return 0
+                fi
+                break
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0-3 之间的数字。${PLAIN}"
+                continue
+                ;;
+        esac
+
+        # 输入允许的登录用户名（默认 root）
+        local wl_user=""
+        while true; do
+            read_menu_choice "请输入允许的登录用户名（默认 root，回车默认，支持 *）: " wl_user || return 0
+            [[ -z "$wl_user" ]] && wl_user="root"
+            if [[ "$wl_user" =~ ^[A-Za-z0-9._*-]+$ ]]; then
+                break
+            fi
+            echo -e "${RED}用户名格式无效：仅允许字母、数字、.、_、- 或 *，不可含空格或 @。${PLAIN}"
+        done
+
+        # 输入允许的来源 IP 或 CIDR 网段（按分类智能提供默认参考）
+        local default_target="" target_prompt="请输入允许的来源 IP 或 CIDR 网段（如 203.0.113.10 或 10.1.1.0/24）: "
+        if [[ "$cat_choice" == "1" && -n "$wg_subnet" ]]; then
+            default_target="$wg_subnet"
+            target_prompt="请输入允许的来源 IP 或 CIDR 网段（回车默认 ${wg_subnet}，如 10.1.1.0/24）: "
+        elif [[ "$cat_choice" == "2" && -n "$current_ip" ]]; then
+            default_target="$current_ip"
+            target_prompt="请输入允许的来源 IP 或 CIDR 网段（回车默认 ${current_ip}，如 203.0.113.10）: "
+        fi
+
+        local wl_target=""
+        while true; do
+            read_menu_choice "$target_prompt" wl_target || return 0
+            [[ -z "$wl_target" && -n "$default_target" ]] && wl_target="$default_target"
+            if is_valid_ssh_wl_target "$wl_target"; then
+                break
+            fi
+            echo -e "${RED}IP / 网段格式无效：请输入合法的单个 IPv4/IPv6 或 CIDR 网段（严禁空格或非法字符）。${PLAIN}"
+        done
+
+        local new_entry="${wl_user}@${wl_target}"
+        local is_dup=0 ex=""
+        for ex in "${rule_entries[@]}"; do
+            [[ "$ex" == "$new_entry" ]] && is_dup=1
+        done
+        if [[ $is_dup -eq 1 ]]; then
+            echo -e "${YELLOW}条目 ${new_entry} 已在白名单中，已自动跳过重复添加。${PLAIN}"
+        else
+            local cat_exists=0 c=""
+            for c in "${cat_order[@]}"; do
+                [[ "$c" == "$cur_cat" ]] && cat_exists=1
+            done
+            [[ $cat_exists -eq 0 ]] && cat_order+=("$cur_cat")
+            rule_cats+=("$cur_cat")
+            rule_entries+=("$new_entry")
+            added_any=1
+            echo -e "${GREEN}已暂存白名单规则：[${cur_cat}] AllowUsers ${new_entry}${PLAIN}"
+        fi
+
+        # 循环询问是否继续添加
+        local cont=""
+        while true; do
+            read_menu_choice "是否继续添加下一条白名单规则？(y/n，输入 n 结束添加并进入下一步): " cont || cont="n"
+            case "${cont,,}" in
+                ""|y|yes)
+                    cont="y"
+                    break
+                    ;;
+                n|no)
+                    cont="n"
+                    break
+                    ;;
+                *)
+                    echo -e "${RED}请输入 y 继续添加，或输入 n 结束添加。${PLAIN}"
+                    ;;
+            esac
+        done
+        [[ "$cont" == "n" ]] && break
+    done
+
+    if (( ${#rule_entries[@]} == 0 )); then
+        echo -e "${YELLOW}白名单为空，未作任何修改。${PLAIN}"
+        return 0
+    fi
+
+    # 6. 生成多行分段注释格式的临时配置文件并展示完整预览
+    local tmp_wl=""
+    tmp_wl="$(mktemp /tmp/debian12menu_sshwl.XXXXXX 2>/dev/null)" || {
+        echo -e "${RED}错误：创建临时文件失败。${PLAIN}"
+        return 1
+    }
+
+    {
+        echo "# ${wl_file}"
+        # 强制回到全局上下文，防止被更早 drop-in 中未闭合的 Match 块静默吞掉（U02）
+        echo "Match all"
+        local cat_idx=0 cat_name="" i=0
+        for cat_name in "${cat_order[@]}"; do
+            local has_items=0
+            for i in "${!rule_entries[@]}"; do
+                if [[ "${rule_cats[$i]}" == "$cat_name" ]]; then
+                    has_items=1
+                    break
+                fi
+            done
+            (( has_items )) || continue
+
+            cat_idx=$((cat_idx + 1))
+            echo ""
+            echo "# ${cat_idx}. ${cat_name}"
+            for i in "${!rule_entries[@]}"; do
+                if [[ "${rule_cats[$i]}" == "$cat_name" ]]; then
+                    echo "AllowUsers ${rule_entries[$i]}"
+                fi
+            done
+        done
+    } > "$tmp_wl"
+
+    echo ""
+    echo -e "${CYAN}即将写入 ${wl_file} 的完整配置预览：${PLAIN}"
+    echo "========================================"
+    cat "$tmp_wl"
+    echo "========================================"
+
+    # 提醒检查当前连接 IP 是否在显式白名单中
+    if [[ -n "$current_ip" ]] && ! grep -qF "@${current_ip}" "$tmp_wl" && ! grep -qE '@(\*|0\.0\.0\.0/0|::/0)$' "$tmp_wl"; then
+        echo -e "${YELLOW}提示：当前连接来源 IP (${current_ip}) 未显式出现在单 IP 条目中，请确认它已被上方网段覆盖，否则新窗口测试将会失败并触发自动回退。${PLAIN}"
+    fi
+
+    # 7. 双保险防失联生效流程：备份 -> 写入 -> sshd -t 预检 -> reload -> 新窗口测试确认
+    mkdir -p "$wl_dir" || {
+        rm -f "$tmp_wl"
+        echo -e "${RED}错误：创建目录 ${wl_dir} 失败。${PLAIN}"
+        return 1
+    }
+
+    _SSH_WL_ABORT=0
+    _SSH_WL_HAD_PREV=0
+    _SSH_WL_BACKUP_FILE=""
+    if [[ -f "$wl_file" ]]; then
+        _SSH_WL_HAD_PREV=1
+        _SSH_WL_BACKUP_FILE="$(mktemp /tmp/debian12menu_sshwl_bak.XXXXXX 2>/dev/null)" || {
+            rm -f "$tmp_wl"
+            echo -e "${RED}错误：创建原白名单备份失败，已中止写入。${PLAIN}"
+            return 1
+        }
+        if ! cp -a "$wl_file" "$_SSH_WL_BACKUP_FILE"; then
+            rm -f "$tmp_wl" "$_SSH_WL_BACKUP_FILE"
+            _SSH_WL_BACKUP_FILE=""
+            echo -e "${RED}错误：备份原白名单失败，已中止写入。${PLAIN}"
+            return 1
+        fi
+    fi
+
+    trap '_ssh_wl_trap_rollback' INT TERM HUP
+
+    if ! install -m 644 "$tmp_wl" "$wl_file"; then
+        rm -f "$tmp_wl"
+        _ssh_wl_trap_rollback
+        return 1
+    fi
+    rm -f "$tmp_wl"
+
+    # 语法预检：失败则立即回滚，绝不重载服务
+    if ! sshd -t 2>&1; then
+        echo -e "${RED}sshd -t 语法校验失败！正在自动回滚本次修改（未重载 SSH 服务）...${PLAIN}"
+        if [[ "$_SSH_WL_HAD_PREV" -eq 1 && -n "$_SSH_WL_BACKUP_FILE" && -f "$_SSH_WL_BACKUP_FILE" ]]; then
+            cp -a "$_SSH_WL_BACKUP_FILE" "$wl_file" 2>/dev/null && chmod 644 "$wl_file" 2>/dev/null || true
+        else
+            rm -f "$wl_file" 2>/dev/null || true
+        fi
+        trap - INT TERM HUP
+        [[ -n "$_SSH_WL_BACKUP_FILE" ]] && rm -f "$_SSH_WL_BACKUP_FILE" 2>/dev/null || true
+        _SSH_WL_BACKUP_FILE=""
+        _SSH_WL_HAD_PREV=0
+        return 1
+    fi
+
+    # 平滑重载 SSH 服务（优先 systemctl reload ssh，保持当前会话不断开）
+    if ! reload_or_restart_ssh_service; then
+        echo -e "${RED}重载 SSH 服务失败，正在自动撤销本次白名单修改并恢复原状...${PLAIN}"
+        _ssh_wl_trap_rollback
+        return 1
+    fi
+
+    echo ""
+    echo -e "${YELLOW}====================================================================${PLAIN}"
+    echo -e "${YELLOW}请保持当前窗口不要关闭，立即新开终端窗口分别测试白名单内 IP 的登录连通性！${PLAIN}"
+    echo -e "${YELLOW}====================================================================${PLAIN}"
+
+    local wl_confirm=""
+    read_menu_choice "新窗口是否可登陆？(y/n): " wl_confirm || wl_confirm="n"
+    [[ "$_SSH_WL_ABORT" -eq 1 ]] && return 130
+
+    case "$wl_confirm" in
+        y|Y)
+            trap - INT TERM HUP
+            [[ -n "$_SSH_WL_BACKUP_FILE" ]] && rm -f "$_SSH_WL_BACKUP_FILE" 2>/dev/null || true
+            _SSH_WL_BACKUP_FILE=""
+            _SSH_WL_HAD_PREV=0
+            echo -e "${GREEN}SSH 登录白名单已确认保存并生效 (${wl_file})！${PLAIN}"
+            ;;
+        *)
+            echo -e "${YELLOW}未确认登录成功，正在自动撤销白名单并恢复原状...${PLAIN}"
+            if [[ "$_SSH_WL_HAD_PREV" -eq 1 && -n "$_SSH_WL_BACKUP_FILE" && -f "$_SSH_WL_BACKUP_FILE" ]]; then
+                cp -a "$_SSH_WL_BACKUP_FILE" "$wl_file" 2>/dev/null && chmod 644 "$wl_file" 2>/dev/null || true
+            else
+                rm -f "$wl_file" 2>/dev/null || true
+            fi
+            reload_or_restart_ssh_service
+            trap - INT TERM HUP
+            [[ -n "$_SSH_WL_BACKUP_FILE" ]] && rm -f "$_SSH_WL_BACKUP_FILE" 2>/dev/null || true
+            _SSH_WL_BACKUP_FILE=""
+            _SSH_WL_HAD_PREV=0
+            echo -e "${GREEN}已自动撤销白名单恢复原状。${PLAIN}"
+            ;;
+    esac
+}
+
+# 2.4 设定定时重启
 config_scheduled_reboot() {
     require_root || return 1
 
@@ -1293,7 +1728,7 @@ config_scheduled_reboot() {
         return 1
     fi
 
-    echo -e "${CYAN}[2.5] 定时重启管理（默认以北京时间为准）：${PLAIN}"
+    echo -e "${CYAN}[2.4] 定时重启管理（默认以北京时间为准）：${PLAIN}"
     echo "  1. 设置定时重启（每日 / 每周 / 每月）"
     echo "  2. 查看当前定时重启任务"
     echo "  3. 清除定时重启任务"
@@ -1369,7 +1804,7 @@ config_scheduled_reboot() {
             minute=$((10#${BASH_REMATCH[2]}))
 
             # 所有参数校验通过后，写入 crontab 前再检查系统时区（避免中途取消或输入错误产生时区副作用）
-            # 说明：此处联动调用 2.6 config_set_timezone 同步系统时区
+            # 说明：此处联动调用 2.5 config_set_timezone 同步系统时区
             local cur_tz="" tz_label="北京时间"
             cur_tz="$(get_current_timezone || true)"
             if [[ "$cur_tz" != "Asia/Shanghai" ]]; then
@@ -1441,8 +1876,8 @@ config_scheduled_reboot() {
     esac
 }
 
-# 2.6 修改系统时区（CST, +8）
-# 注：2.5 config_scheduled_reboot 也会在需要校准北京时间时联动调用本函数
+# 2.5 修改系统时区（CST, +8）
+# 注：2.4 config_scheduled_reboot 也会在需要校准北京时间时联动调用本函数
 config_set_timezone() {
     require_root || return 1
 
@@ -1457,7 +1892,7 @@ config_set_timezone() {
         display_tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
     fi
 
-    echo -e "${CYAN}[2.6] 当前系统时区：${GREEN}${display_tz:-未知}${PLAIN}"
+    echo -e "${CYAN}[2.5] 当前系统时区：${GREEN}${display_tz:-未知}${PLAIN}"
     echo -e "${CYAN}当前系统时间：$(date '+%Y-%m-%d %H:%M:%S %Z (%z)')${PLAIN}"
 
     # 仅当 /etc/localtime 真实指向 Asia/Shanghai 且 /etc/timezone 无冲突时才直接跳过
@@ -1499,7 +1934,7 @@ config_set_timezone() {
         return 1
     fi
 
-    # 若 cron 正在运行，重启以刷新其缓存的时区（确保 2.5 定时重启按北京时间触发）
+    # 若 cron 正在运行，重启以刷新其缓存的时区（确保 2.4 定时重启按北京时间触发）
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet cron 2>/dev/null; then
         if systemctl restart cron 2>/dev/null; then
             echo -e "${GREEN}已联动重启 cron 服务，定时任务将立即按北京时间生效。${PLAIN}"
@@ -2975,6 +3410,45 @@ menu_check() {
     done
 }
 
+# 2.3 SSH相关二级子菜单（独立循环，执行完毕均停留本菜单，仅输入 0 返回配置类菜单）
+menu_config_ssh() {
+    while true; do
+        echo ""
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo -e "${CYAN}            2.3 SSH相关 菜单            ${PLAIN}"
+        echo -e "${CYAN}========================================${PLAIN}"
+        echo "  1. 修改 SSH 端口"
+        echo "  2. 修改 SSH 登陆方式（密码/密钥）"
+        echo "  3. 配置 SSH 登录白名单"
+        echo "----------------------------------------"
+        echo "  0. 返回配置类菜单"
+        echo -e "${CYAN}========================================${PLAIN}"
+        local ssh_choice=""
+        read_menu_choice "请输入选项 [0-3]: " ssh_choice || return 0
+
+        case "$ssh_choice" in
+            1)
+                run_or_preview "2.3.1 修改 SSH 端口" config_change_ssh_port
+                pause_and_continue
+                ;;
+            2)
+                run_or_preview "2.3.2 修改 SSH 登陆方式（密码/密钥）" config_toggle_ssh_auth
+                pause_and_continue
+                ;;
+            3)
+                run_or_preview "2.3.3 配置 SSH 登录白名单" config_ssh_whitelist
+                pause_and_continue
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                echo -e "${RED}无效输入，请输入 0-3 之间的数字。${PLAIN}"
+                ;;
+        esac
+    done
+}
+
 # 2. 配置类菜单
 menu_config() {
     while true; do
@@ -2984,15 +3458,14 @@ menu_config() {
         echo -e "${CYAN}========================================${PLAIN}"
         echo "  1. 修改系统名称"
         echo "  2. 安装常用依赖"
-        echo "  3. 修改 SSH 端口"
-        echo "  4. 修改 SSH 登陆方式（密码/密钥）"
-        echo "  5. 设定定时重启"
-        echo "  6. 修改系统时区（CST, +8）"
+        echo "  3. SSH相关"
+        echo "  4. 设定定时重启"
+        echo "  5. 修改系统时区（CST, +8）"
         echo "----------------------------------------"
         echo "  0. 返回主菜单"
         echo -e "${CYAN}========================================${PLAIN}"
         local choice=""
-        read_menu_choice "请输入选项 [0-6]: " choice || return 0
+        read_menu_choice "请输入选项 [0-5]: " choice || return 0
 
         case "$choice" in
             1)
@@ -3004,26 +3477,21 @@ menu_config() {
                 pause_and_continue
                 ;;
             3)
-                run_or_preview "2.3 修改 SSH 端口" config_change_ssh_port
-                pause_and_continue
+                menu_config_ssh
                 ;;
             4)
-                run_or_preview "2.4 修改 SSH 登陆方式（密码/密钥）" config_toggle_ssh_auth
+                run_or_preview "2.4 设定定时重启" config_scheduled_reboot
                 pause_and_continue
                 ;;
             5)
-                run_or_preview "2.5 设定定时重启" config_scheduled_reboot
-                pause_and_continue
-                ;;
-            6)
-                run_or_preview "2.6 修改系统时区（CST, +8）" config_set_timezone
+                run_or_preview "2.5 修改系统时区（CST, +8）" config_set_timezone
                 pause_and_continue
                 ;;
             0)
                 return 0
                 ;;
             *)
-                echo -e "${RED}无效输入，请输入 0-6 之间的数字。${PLAIN}"
+                echo -e "${RED}无效输入，请输入 0-5 之间的数字。${PLAIN}"
                 ;;
         esac
     done
